@@ -10,6 +10,9 @@ CLAUDE.md
 Goffer本地知识库/
 八股/
 
+# 本地技术预研与概念验证实验
+/poc/
+
 # 测试报告和覆盖率
 .nyc_output/
 cypress/screenshots/
