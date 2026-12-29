@@ -10,6 +10,10 @@
     <packaging>pom</packaging>
     <name>FoliumPrism</name>
 
+    <modules>
+        <module>prism-analysis-worker</module>
+    </modules>
+
     <properties>
         <!-- 编译与编码 -->
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
