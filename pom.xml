@@ -11,6 +11,7 @@
     <name>FoliumPrism</name>
 
     <modules>
+        <module>prism-analysis-core</module>
         <module>prism-analysis-worker</module>
     </modules>
 

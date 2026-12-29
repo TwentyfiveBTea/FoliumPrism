@@ -1,0 +1,128 @@
+package io.foliumprism.execution;
+
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.stream.Stream;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+/**
+ * 只对可信构建目录执行一次固定自检。独立类路径和空环境不能替代操作系统沙箱。
+ */
+public final class ProbeProcess {
+
+    private static final int MAX_RESPONSE_BYTES = 1024;
+    private static final int MAX_WORKER_HEAP_MIB = 128;
+    private static final Duration WORKER_TIMEOUT = Duration.ofSeconds(15);
+    private static final JsonMapper JSON = JsonMapper.builder()
+            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .build();
+    private static final String EXPECTED =
+            """
+            {"type":"UserService","method":"getUserName","returnType":"String","offset":41}""";
+
+    private ProbeProcess() {}
+
+    /**
+     * 用宿主自身的 JDK 启动受信构建产物，禁止继承宿主类路径。
+     *
+     * @param library 同一构建目录中的工作进程库目录
+     * @return 通过检验的单行数据
+     * @throws IOException 工作进程或返回数据异常
+     * @throws InterruptedException 等待被中断
+     */
+    public static String verify(Path library) throws IOException, InterruptedException {
+        if (!Files.isDirectory(library)) {
+            throw new IOException("缺少工作进程依赖");
+        }
+        return exchange(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx" + MAX_WORKER_HEAP_MIB + "m", "-Duser.home=.", "-Djava.io.tmpdir=.",
+                "-cp", library.resolve("*").toString(),
+                "io.foliumprism.worker.WorkerProbe"), WORKER_TIMEOUT);
+    }
+
+    /**
+     * 输出有上限，错误流与协议分离。读取和进程退出共享同一个超时预算，
+     * 即使子进程不关闭管道或提前关闭输出也能结束等待。
+     */
+    static String exchange(List<String> command, Duration timeout) throws IOException, InterruptedException {
+        try (Scratch scratch = new Scratch(Files.createTempDirectory("folium-probe-"))) {
+            ProcessBuilder builder = new ProcessBuilder(command)
+                    .directory(scratch.directory().toFile())
+                    .redirectError(ProcessBuilder.Redirect.DISCARD);
+            builder.environment().clear();
+            Process child = builder.start();
+            try {
+                FutureTask<String> work = new FutureTask<>(() -> receive(child));
+                Thread.startVirtualThread(work);
+                return work.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                throw new IOException("工作进程自检超时", e);
+            } catch (ExecutionException e) {
+                throw new IOException("工作进程自检失败", e.getCause());
+            } finally {
+                if (child.isAlive()) {
+                    child.destroyForcibly().waitFor();
+                }
+            }
+        }
+    }
+
+    /**
+     * 只清理本次创建的目录。默认不跟随符号链接，清理失败也保留原始异常。
+     */
+    private record Scratch(Path directory) implements AutoCloseable {
+
+        @Override
+        public void close() throws IOException {
+            try (Stream<Path> entries = Files.walk(directory)) {
+                for (Path entry : entries.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.delete(entry);
+                }
+            }
+        }
+    }
+
+    private static String receive(Process child) throws IOException, InterruptedException {
+        try (OutputStream request = child.getOutputStream()) {
+            request.write("{\"op\":\"probe\"}\n".getBytes(UTF_8));
+        }
+        byte[] bytes;
+        try (InputStream response = child.getInputStream()) {
+            bytes = response.readNBytes(MAX_RESPONSE_BYTES + 1);
+        }
+        if (bytes.length > MAX_RESPONSE_BYTES || child.waitFor() != 0) {
+            throw new IOException("工作进程输出超限或异常退出");
+        }
+        String row = new String(bytes, UTF_8);
+        if (!row.endsWith("\n") || row.indexOf('\n') != row.length() - 1 || row.contains("\r")) {
+            throw new IOException("需要完整的单行响应");
+        }
+        try {
+            JsonNode result = JSON.readTree(row);
+            if (!JSON.readTree(EXPECTED).equals(result)) {
+                throw new IOException("样例结果不匹配");
+            }
+            return JSON.writeValueAsString(result);
+        } catch (JacksonException e) {
+            // 解析器的异常消息可能包含原始输入，不向宿主传播该内容。
+            throw new IOException("工作进程响应格式错误");
+        }
+    }
+}
