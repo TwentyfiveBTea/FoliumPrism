@@ -10,9 +10,11 @@
     <packaging>pom</packaging>
     <name>FoliumPrism</name>
 
+    <!-- Worker 先于 CLI 打包，供 CLI 分装本轮构建产物。 -->
     <modules>
         <module>prism-analysis-core</module>
         <module>prism-analysis-worker</module>
+        <module>prism-analysis-cli</module>
     </modules>
 
     <properties>
