@@ -32,6 +32,16 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 `verify` 会核对两个目录的文件及其内容，并从独立进程执行命令行和 Java 调用测试。使用 `--help` 查看参数。自检只验证工程连通性与样例行为，尚未实现对真实仓库的安全隔离和语义分析。
 
+### 双仓验收语料
+
+步骤 02 提供 [e01-mini-v1 虚构订单仓与商品仓](prism-analysis-core/src/test/resources/corpus/e01-mini-v1/README.md)。分题答案和源码证据分别保存在 `cases.jsonl` 和 `evidence.jsonl` 中，每行一个对象。在根目录单独运行以下命令，核对输入字节、源码位置、独立预期、变更序列和宿主读取边界。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=E01*Test' test
+```
+
+这些测试只使用自带材料。CLI 和 SDK 仍只支持自检，Feign 与 MVC 跨仓匹配留待后续实现。
+
 ### Core 包结构
 
 以 [`io.foliumprism`](prism-analysis-core/src/main/java/io/foliumprism) 为根包，按功能域组织代码。异常和枚举分别放在所属功能域的 `exception` 和 `enums` 子包。
