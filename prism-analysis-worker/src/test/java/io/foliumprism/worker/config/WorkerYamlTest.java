@@ -1,4 +1,4 @@
-package io.foliumprism.worker;
+package io.foliumprism.worker.config;
 
 import java.util.List;
 import java.util.Map;
