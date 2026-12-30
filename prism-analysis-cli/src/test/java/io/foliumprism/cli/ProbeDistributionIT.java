@@ -27,7 +27,7 @@ class ProbeDistributionIT {
     private static final String EXPECTED =
             """
             {"type":"UserService","method":"getUserName","returnType":"String","offset":41}
-            """;
+            """.stripTrailing() + System.lineSeparator();
 
     @TempDir
     Path temp;
@@ -50,11 +50,22 @@ class ProbeDistributionIT {
 
     @Test
     void runsStandaloneJavaConsumerWithoutCliOrWorkerOnItsClasspath() throws Exception {
+        assertEquals(EXPECTED, launch(consumerCommand(), 0));
+    }
+
+    @Test
+    void bundledCoreRejectsAnAlternateWorkerLibrary() throws Exception {
+        List<String> command = new ArrayList<>(consumerCommand());
+        command.add(Files.createDirectory(temp.resolve("lib")).toString());
+        assertEquals("", launch(command, 0));
+    }
+
+    private List<String> consumerCommand() throws Exception {
         String path = jars(HOST).stream()
                 .filter(file -> !file.getFileName().toString().matches("(picocli|slf4j-simple|prism-analysis-cli)-.*"))
                 .map(Path::toString).collect(Collectors.joining(File.pathSeparator));
         Path consumer = Path.of(getClass().getResource("/ProbeConsumer.java").toURI());
-        assertEquals(EXPECTED, launch(List.of("-cp", path, consumer.toString()), 0));
+        return List.of("-cp", path, consumer.toString());
     }
 
     @Test
@@ -111,7 +122,8 @@ class ProbeDistributionIT {
 
     private String launch(List<String> args, int expectedExit) throws Exception {
         List<String> command = new ArrayList<>();
-        command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        String executable = File.separatorChar == '\\' ? "java.exe" : "java";
+        command.add(Path.of(System.getProperty("java.home"), "bin", executable).toString());
         command.addAll(args);
         Path out = temp.resolve("out");
         Path err = temp.resolve("err");
