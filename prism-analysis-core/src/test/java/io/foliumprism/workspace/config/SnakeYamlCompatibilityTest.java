@@ -1,4 +1,4 @@
-package io.foliumprism.workspace;
+package io.foliumprism.workspace.config;
 
 import org.junit.jupiter.api.Test;
 import org.snakeyaml.engine.v2.api.Load;

@@ -1,6 +1,8 @@
-package io.foliumprism.workspace;
+package io.foliumprism.workspace.sample;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -9,6 +11,8 @@ import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+// 初始化阶段的样例夹具依赖 unix:nlink，正式读取另由跨平台契约测试验证。
+@EnabledOnOs({OS.MAC, OS.LINUX})
 class WorkspaceReadTest {
 
     @TempDir

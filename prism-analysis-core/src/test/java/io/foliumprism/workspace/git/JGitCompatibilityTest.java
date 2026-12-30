@@ -1,4 +1,4 @@
-package io.foliumprism.workspace;
+package io.foliumprism.workspace.git;
 
 import org.eclipse.jgit.errors.RepositoryNotFoundException;
 import org.eclipse.jgit.lib.CommitBuilder;

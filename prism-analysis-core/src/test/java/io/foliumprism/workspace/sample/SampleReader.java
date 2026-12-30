@@ -1,4 +1,4 @@
-package io.foliumprism.workspace;
+package io.foliumprism.workspace.sample;
 
 import java.io.IOException;
 import java.io.InputStream;
