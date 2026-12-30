@@ -24,18 +24,6 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIf("hasFileAccess")
 class WorkspaceAccessTest extends WorkspaceDirectories {
 
-    static boolean hasFileAccess() throws WorkspaceException {
-        try {
-            FileAccessProvider.current();
-            return true;
-        } catch (WorkspaceException failure) {
-            if (failure.reason() == WorkspaceRejectionReason.UNSUPPORTED) {
-                return false;
-            }
-            throw failure;
-        }
-    }
-
     @Test
     void requiresThreeAccessibleDisjointPhysicalRoots() throws IOException {
         WorkspaceAccess.authorize(input, scratch, output);

@@ -1,5 +1,7 @@
 package io.foliumprism.workspace.access;
 
+import io.foliumprism.workspace.enums.WorkspaceRejectionReason;
+import io.foliumprism.workspace.exception.WorkspaceException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -25,6 +27,18 @@ abstract class WorkspaceDirectories {
     Path input;
     Path scratch;
     Path output;
+
+    static boolean hasFileAccess() throws WorkspaceException {
+        try {
+            FileAccessProvider.current();
+            return true;
+        } catch (WorkspaceException failure) {
+            if (failure.reason() == WorkspaceRejectionReason.UNSUPPORTED) {
+                return false;
+            }
+            throw failure;
+        }
+    }
 
     @BeforeEach
     void roots() throws IOException {
