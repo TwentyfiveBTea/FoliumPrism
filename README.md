@@ -26,7 +26,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ## 模块与验证范围
 
-- `prism-analysis-core` 负责工作区访问约束，并提供 Java 自检入口，启动独立 JVM 并校验结果。
+- `prism-analysis-core` 负责工作区访问约束和任务编排，并提供 Java 自检入口，启动独立 JVM 并校验结果。
 - `prism-analysis-worker` 用 JDT 解析内置样例，只接受固定的自检请求。
 - `prism-analysis-cli` 通过 picocli 调用 Core，组装 `target/probe/lib/` 和 `target/probe/worker/lib/` 两组原始 JAR。自检时请保留两者的相对位置，只运行自己构建的受信产物。
 
@@ -42,6 +42,25 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 这些测试只使用自带材料。CLI 和 SDK 仍只支持自检，Feign 与 MVC 跨仓匹配留待后续实现。
 
+### 分析任务控制
+
+步骤 03 在 Core 内提供[任务协调器](prism-analysis-core/src/main/java/io/foliumprism/application/task/TaskCoordinator.java)。受信宿主共享一个协调器，通过 [TaskSource](prism-analysis-core/src/main/java/io/foliumprism/application/task/TaskSource.java) 提供当前权限、输入和工作单元。下面的命令运行专项测试，包括虚构仓库的只读联验。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=Task*Test' test
+```
+
+| 操作 | 会话内行为 |
+| --- | --- |
+| `start`、`status`、`await` | 受理时分配独立任务号，可查看阶段、耗时、文件计数和诊断，或等待终态。完成发现前总数未知 |
+| `cancel`、`retry` | 取消请求可重复提交，最终状态通过回执核对。重试重新鉴权并获取当前输入，产生关联父任务的新任务号 |
+| `lastSuccess` | 仅返回同一授权、工作区和范围内最近一次完整结果。提交前核对输入、授权、代次和结果引用，旧任务不能覆盖新结果 |
+| `releaseReceipt`、`close` | 已回收的终态任务可显式释放回执。关闭协调器时停止接收新任务并取消尚未提交的工作 |
+
+每个工作区最多两个在途任务，同一宿主串行处理输入，排队计入总时限。[资源预算](prism-analysis-core/src/main/java/io/foliumprism/api/task/enums/ResourceLimit.java)可按请求下调。工作集和暂存按宿主申报的字节预留，工作单元未退出时继续占用额度。诊断使用固定分类与获准的逻辑位置，超出展示上限仍保留分类计数。
+
+测试使用受控执行结果。主动少选仓库、缺少配置等情况可保留完整的已选范围。已选文件处理失败时，仅经核验的独立部分可作为 `PARTIAL` 返回。无可用结果时任务失败。当前结果引用只在本次宿主会话内有效，不写入磁盘。正式 Worker 隔离、真实解析和快照恢复仍待后续步骤接入。
+
 ### Core 包结构
 
 以 [`io.foliumprism`](prism-analysis-core/src/main/java/io/foliumprism) 为根包，按功能域组织代码。异常和枚举分别放在所属功能域的 `exception` 和 `enums` 子包。
@@ -49,6 +68,9 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 | 包 | 职责 | 主要类型 |
 | --- | --- | --- |
 | `api` | Java 自检入口 | `EngineProbe` |
+| `api.task`、`api.task.enums` | 请求、回执、预算、诊断及状态约束 | `AnalysisRequest`、`TaskReceipt`、`TaskBudget`、`Diagnostic`、`TaskState` |
+| `application.task` | 登记、调度、计量、取消、校验与生效决定 | `TaskCoordinator`、`TaskRun`、`TaskSource` |
+| `application.task.enums`、`application.task.exception` | 输入类型和受控拒绝原因 | `InputKind`、`TaskException` |
 | `execution` | 启动和回收 Worker，校验响应 | `ProbeProcess` |
 | `execution.enums` | Worker 输入类别 | `WorkerInput` |
 | `workspace.access` | 统一校验授权和读取上限，选择平台实现，持有只读副本 | `WorkspaceAccess`、`SecureFileAccess`、`FileAccessProvider`、`InputSnapshot` |
