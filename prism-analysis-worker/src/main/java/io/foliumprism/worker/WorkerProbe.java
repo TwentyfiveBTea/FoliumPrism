@@ -90,6 +90,8 @@ public final class WorkerProbe {
         options.put(JavaCore.COMPILER_PB_ENABLE_PREVIEW_FEATURES, JavaCore.DISABLED);
         ASTParser parser = ASTParser.newParser(AST.getJLSLatest());
         parser.setCompilerOptions(options);
+        // 仅解析传入的字符，不配置目标类路径或解析外部绑定。
+        parser.setResolveBindings(false);
         return parser;
     }
 
@@ -107,7 +109,7 @@ public final class WorkerProbe {
                 throw new IOException("不支持的自检请求");
             }
         } catch (JacksonException e) {
-            throw new IOException("自检请求格式错误", e);
+            throw new IOException("自检请求格式错误");
         }
     }
 }

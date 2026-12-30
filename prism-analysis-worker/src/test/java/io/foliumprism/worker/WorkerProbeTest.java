@@ -17,6 +17,7 @@ import static java.nio.charset.StandardCharsets.UTF_16LE;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -88,5 +89,12 @@ class WorkerProbeTest {
         ASTParser parser = WorkerProbe.newParser();
         parser.setSource(source.toCharArray());
         return (CompilationUnit) parser.createAST(null);
+    }
+
+    @Test
+    void malformedInputNeverSurvivesInTheExceptionChain() {
+        byte[] input = "{\"op\":SYNTHETIC_PRIVATE}".getBytes(UTF_8);
+        IOException failure = assertThrows(IOException.class, () -> WorkerProbe.probe(new ByteArrayInputStream(input)));
+        assertNull(failure.getCause());
     }
 }
