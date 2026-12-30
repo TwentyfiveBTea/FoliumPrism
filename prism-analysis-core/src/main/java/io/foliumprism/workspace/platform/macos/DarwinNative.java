@@ -1,0 +1,67 @@
+package io.foliumprism.workspace.platform.macos;
+
+import com.sun.jna.Library;
+import com.sun.jna.Native;
+import com.sun.jna.Pointer;
+import com.sun.jna.Structure;
+import com.sun.jna.platform.mac.SystemB.Statfs;
+import com.sun.jna.platform.unix.LibCAPI;
+
+/**
+ * macOS 文件访问的 JNA 接口与内存布局。首次访问 LIB 时才解析进程中的系统库符号。
+ */
+final class DarwinNative {
+
+    static final LibC LIB = Native.load(null, LibC.class);
+
+    private DarwinNative() {}
+
+    /**
+     * 复用 JNA Platform 的用户和描述符接口，补充按目录打开、状态检查与 ACL 操作。
+     */
+    interface LibC extends Library, LibCAPI {
+
+        int openat(int parent, byte[] name, int flags);
+        int fstat(int fd, Stat stat);
+        int fstatat(int parent, byte[] name, Stat stat, int flags);
+        long pread(int fd, byte[] buffer, long count, long offset);
+        int fstatfs(int fd, Statfs statfs);
+        int faccessat(int parent, byte[] name, int mode, int flags);
+        Pointer acl_get_fd(int fd);
+        int acl_free(Pointer acl);
+    }
+
+    /**
+     * macOS arm64 的 struct stat。JNA 按 SDK 的字段顺序和原生对齐规则映射，
+     * 保留不参与身份比较的字段，保证系统调用写入完整结构。
+     */
+    @Structure.FieldOrder({"device", "mode", "links", "inode", "owner", "group", "specialDevice",
+            "accessSeconds", "accessNanos", "modifiedSeconds", "modifiedNanos", "changedSeconds",
+            "changedNanos", "birthSeconds", "birthNanos", "size", "blocks", "blockSize", "flags",
+            "generation", "reserved", "spare"})
+    public static final class Stat extends Structure {
+
+        public int device;
+        public short mode;
+        public short links;
+        public long inode;
+        public int owner;
+        public int group;
+        public int specialDevice;
+        public long accessSeconds;
+        public long accessNanos;
+        public long modifiedSeconds;
+        public long modifiedNanos;
+        public long changedSeconds;
+        public long changedNanos;
+        public long birthSeconds;
+        public long birthNanos;
+        public long size;
+        public long blocks;
+        public int blockSize;
+        public int flags;
+        public int generation;
+        public int reserved;
+        public long[] spare = new long[2];
+    }
+}
