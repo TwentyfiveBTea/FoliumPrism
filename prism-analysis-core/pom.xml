@@ -28,6 +28,16 @@
             <artifactId>json-schema-validator</artifactId>
         </dependency>
 
+        <!-- 在同一个文件描述符上校验身份并读取。 -->
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna-platform</artifactId>
+        </dependency>
+
         <!-- 工作区配置与本地 Git 元数据 -->
         <dependency>
             <groupId>org.snakeyaml</groupId>
