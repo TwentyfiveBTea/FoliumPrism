@@ -1,5 +1,6 @@
 package io.foliumprism.workspace.access;
 
+import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.execution.enums.WorkerInput;
 import io.foliumprism.workspace.access.SecureFileAccess.DirectoryRequest;
 import io.foliumprism.workspace.access.SecureFileAccess.Identity;
@@ -23,8 +24,6 @@ final class WorkspaceAccess {
     private static final int MAX_ROOT_DEPTH = 128;
 
     private static final int MAX_DIRECTORY_DEPTH = 32;
-    private static final int MAX_JAVA_BYTES = 2 * 1024 * 1024;
-    private static final int MAX_CONFIG_BYTES = 256 * 1024;
 
     private static final Pattern PRIVATE_NAME = Pattern.compile(
             "(?i)(^|[-_.])(prod|production|private|keystore)([-_.]|$)");
@@ -86,14 +85,14 @@ final class WorkspaceAccess {
 
     private static int limit(String name) throws WorkspaceException {
         if (name.endsWith(".java")) {
-            return MAX_JAVA_BYTES;
+            return ResourceLimit.JAVA_BYTES.maximum();
         }
         if (DisclosurePolicy.sensitive(name)) {
             throw new WorkspaceException(INVALID_PATH);
         }
         if (name.endsWith(".yaml") || name.endsWith(".yml") || name.endsWith(".properties")
                 || name.equals("pom.xml") || name.equals("build.gradle") || name.equals("build.gradle.kts")) {
-            return MAX_CONFIG_BYTES;
+            return ResourceLimit.CONFIG_BYTES.maximum();
         }
         throw new WorkspaceException(INVALID_PATH);
     }

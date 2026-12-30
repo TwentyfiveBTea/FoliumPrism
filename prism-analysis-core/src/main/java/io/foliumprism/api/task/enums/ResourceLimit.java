@@ -1,0 +1,85 @@
+package io.foliumprism.api.task.enums;
+
+/**
+ * 宿主允许的首轮资源上限。字节和毫秒均含上限
+ */
+public enum ResourceLimit {
+
+    /**
+     * 工作区描述字节数
+     */
+    WORKSPACE_BYTES(128 * 1024),
+
+    /**
+     * 单份 Java 源码字节数
+     */
+    JAVA_BYTES(2 * 1024 * 1024),
+
+    /**
+     * 单份配置字节数
+     */
+    CONFIG_BYTES(256 * 1024),
+
+    /**
+     * 单任务净输入总字节数
+     */
+    INPUT_BYTES(128 * 1024 * 1024),
+
+    /**
+     * 单任务纳入的文件数
+     */
+    FILES(10_000),
+
+    /**
+     * 单任务候选工作集预留字节数
+     */
+    MEMORY_BYTES(256 * 1024 * 1024),
+
+    /**
+     * 单任务临时空间预留字节数
+     */
+    TEMP_BYTES(768 * 1024 * 1024),
+
+    /**
+     * 最多接收的日志字节数
+     */
+    LOG_BYTES(1024 * 1024),
+
+    /**
+     * 单帧最大字节数
+     */
+    FRAME_BYTES(1024 * 1024),
+
+    /**
+     * 可展示的诊断条数
+     */
+    DIAGNOSTICS(5_000),
+
+    /**
+     * 含排队的任务时限
+     */
+    TASK_MILLIS(300_000),
+
+    /**
+     * 单模块累计处理时限
+     */
+    MODULE_MILLIS(90_000),
+
+    /**
+     * 中断后退出宽限
+     */
+    CLEANUP_MILLIS(2_000);
+
+    private final int maximum;
+
+    ResourceLimit(int maximum) {
+        this.maximum = maximum;
+    }
+
+    /**
+     * 返回宿主允许的默认上限
+     */
+    public int maximum() {
+        return maximum;
+    }
+}
