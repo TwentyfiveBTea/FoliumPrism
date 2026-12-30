@@ -3,9 +3,6 @@ package io.foliumprism.api;
 import io.foliumprism.execution.ProbeProcess;
 
 import java.io.IOException;
-import java.net.URISyntaxException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 
 /**
  * 验证本地构建目录里的宿主与独立工作进程能否协作。
@@ -24,14 +21,6 @@ public final class EngineProbe {
      * @throws InterruptedException 调用线程被中断
      */
     public static String verify() throws IOException, InterruptedException {
-        try {
-            Path jar = Path.of(EngineProbe.class.getProtectionDomain().getCodeSource().getLocation().toURI());
-            if (!Files.isRegularFile(jar) || !jar.getParent().endsWith("lib")) {
-                throw new IOException("需要从分装后的 lib 目录运行自检");
-            }
-            return ProbeProcess.verify(jar.getParent().resolveSibling("worker").resolve("lib"));
-        } catch (URISyntaxException e) {
-            throw new IOException("无法定位自检目录", e);
-        }
+        return ProbeProcess.verify();
     }
 }

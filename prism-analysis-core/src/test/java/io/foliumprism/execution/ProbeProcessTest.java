@@ -32,7 +32,7 @@ class ProbeProcessTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"exit", "garbage", "extra", "partial", "huge", "duplicate", "wrong", "trailing"})
+    @ValueSource(strings = {"exit", "crlf", "garbage", "extra", "partial", "huge", "duplicate", "wrong", "trailing"})
     void failedOrMalformedResponseIsNotAResult(String mode) {
         IOException failure = assertThrows(IOException.class, () -> run(mode, FIXTURE_TIMEOUT));
         assertFalse(failure.getMessage().contains("SYNTHETIC_PRIVATE"));
@@ -68,7 +68,7 @@ class ProbeProcessTest {
 
     private String run(String mode, Duration limit) throws Exception {
         String classes = Path.of(getClass().getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
-        List<String> command = List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        List<String> command = List.of(ProbeProcess.javaExecutable().toString(),
                 "-cp", classes, Fixture.class.getName(), mode, temp.resolve("pid").toString());
         return ProbeProcess.exchange(command, limit);
     }
@@ -80,24 +80,27 @@ class ProbeProcessTest {
 
         public static void main(String[] args) throws Exception {
             String request = new String(System.in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-            if (!"{\"op\":\"probe\"}\n".equals(request) || System.getenv("HOME") != null) {
+            if (!"{\"op\":\"probe\"}\n".equals(request)
+                    || System.getenv("HOME") != null || System.getenv("FOLIUM_TEST_TOKEN") != null) {
                 System.exit(2);
             }
             System.err.println("SYNTHETIC_PRIVATE");
+            // Worker 协议固定使用 LF，不能让宿主的行分隔符改变测试帧。
             String row = RESPONSE;
             switch (args[0]) {
-                case "valid" -> System.out.println(row);
+                case "valid" -> System.out.print(row + "\n");
                 case "exit" -> {
-                    System.out.println(row);
+                    System.out.print(row + "\n");
                     System.exit(3);
                 }
-                case "garbage" -> System.out.println("SYNTHETIC_PRIVATE");
+                case "crlf" -> System.out.print(row + "\r\n");
+                case "garbage" -> System.out.print("SYNTHETIC_PRIVATE\n");
                 case "partial" -> System.out.print(row);
                 case "huge" -> System.out.println("x".repeat(100_000));
-                case "extra" -> System.out.println(row + "\n" + row);
-                case "duplicate" -> System.out.println(row.replace("41", "41,\"offset\":41"));
-                case "wrong" -> System.out.println(row.replace("41", "0"));
-                case "trailing" -> System.out.println(row + " {}");
+                case "extra" -> System.out.print(row + "\n" + row + "\n");
+                case "duplicate" -> System.out.print(row.replace("41", "41,\"offset\":41") + "\n");
+                case "wrong" -> System.out.print(row.replace("41", "0") + "\n");
+                case "trailing" -> System.out.print(row + " {}\n");
                 case "leftovers" -> {
                     Files.writeString(Path.of(args[1]), Path.of("").toAbsolutePath().toString());
                     Files.createDirectory(Path.of("nested"));
@@ -111,5 +114,21 @@ class ProbeProcessTest {
                 default -> throw new AssertionError();
             }
         }
+    }
+
+    @Test
+    void refusesAnUntrustedClasspathBeforeStartingTheWorker() throws IOException {
+        Path library = Files.createDirectory(temp.resolve("lib"));
+        IOException failure = assertThrows(IOException.class, () -> ProbeProcess.verify(library));
+        assertEquals("仅允许随包工作进程", failure.getMessage());
+    }
+
+    @Test
+    void executablePathsNeverSurviveInLaunchErrors() {
+        String command = temp.resolve("SYNTHETIC_PRIVATE").toString();
+        IOException failure = assertThrows(IOException.class,
+                () -> ProbeProcess.exchange(List.of(command), FIXTURE_TIMEOUT));
+        assertFalse(failure.toString().contains("SYNTHETIC_PRIVATE"));
+        assertNull(failure.getCause());
     }
 }

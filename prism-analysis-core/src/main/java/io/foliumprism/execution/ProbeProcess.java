@@ -1,14 +1,19 @@
 package io.foliumprism.execution;
 
+import io.foliumprism.execution.enums.WorkerInput;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.net.URISyntaxException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Comparator;
@@ -40,6 +45,26 @@ public final class ProbeProcess {
     private ProbeProcess() {}
 
     /**
+     * 自检只允许 Core 所在受信分装目录的配套库，不接受工作区指定的类路径。
+     */
+    public static String verify() throws IOException, InterruptedException {
+        return launch(bundledLibrary());
+    }
+
+    private static Path bundledLibrary() throws IOException {
+        try {
+            Path jar = Path.of(ProbeProcess.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (!Files.isRegularFile(jar, LinkOption.NOFOLLOW_LINKS) || !jar.getParent().endsWith("lib")
+                    || jar.toString().contains(File.pathSeparator)) {
+                throw new IOException("仅允许随包工作进程");
+            }
+            return jar.getParent().resolveSibling("worker").resolve("lib");
+        } catch (URISyntaxException e) {
+            throw new IOException("无法定位自检目录");
+        }
+    }
+
+    /**
      * 用宿主自身的 JDK 启动受信构建产物，禁止继承宿主类路径。
      *
      * @param library 同一构建目录中的工作进程库目录
@@ -48,12 +73,26 @@ public final class ProbeProcess {
      * @throws InterruptedException 等待被中断
      */
     public static String verify(Path library) throws IOException, InterruptedException {
-        if (!Files.isDirectory(library)) {
+        Path trusted = bundledLibrary();
+        if (!trusted.equals(library)) {
+            throw new IOException("仅允许随包工作进程");
+        }
+        return launch(trusted);
+    }
+
+    static Path javaExecutable() {
+        String executable = File.separatorChar == '\\' ? "java.exe" : "java";
+        return Path.of(System.getProperty("java.home"), "bin", executable);
+    }
+
+    private static String launch(Path trusted) throws IOException, InterruptedException {
+        if (!WorkerInput.BUILT_IN_SAMPLE.isSupported() || Files.isSymbolicLink(trusted.getParent())
+                || !Files.isDirectory(trusted, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("缺少工作进程依赖");
         }
-        return exchange(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx" + MAX_WORKER_HEAP_MIB + "m", "-Duser.home=.", "-Djava.io.tmpdir=.",
-                "-cp", library.resolve("*").toString(),
+        return exchange(List.of(javaExecutable().toString(),
+                "-Xmx" + MAX_WORKER_HEAP_MIB + "m", "-XX:-UsePerfData", "-Duser.home=.", "-Djava.io.tmpdir=.",
+                "-cp", trusted.resolve("*").toString(),
                 "io.foliumprism.worker.WorkerProbe"), WORKER_TIMEOUT);
     }
 
@@ -62,12 +101,17 @@ public final class ProbeProcess {
      * 即使子进程不关闭管道或提前关闭输出也能结束等待。
      */
     static String exchange(List<String> command, Duration timeout) throws IOException, InterruptedException {
-        try (Scratch scratch = new Scratch(Files.createTempDirectory("folium-probe-"))) {
+        try (Scratch scratch = Scratch.create()) {
             ProcessBuilder builder = new ProcessBuilder(command)
                     .directory(scratch.directory().toFile())
                     .redirectError(ProcessBuilder.Redirect.DISCARD);
             builder.environment().clear();
-            Process child = builder.start();
+            Process child;
+            try {
+                child = builder.start();
+            } catch (IOException e) {
+                throw new IOException("无法启动工作进程");
+            }
             try {
                 FutureTask<String> work = new FutureTask<>(() -> receive(child));
                 Thread.startVirtualThread(work);
@@ -75,7 +119,7 @@ public final class ProbeProcess {
             } catch (TimeoutException e) {
                 throw new IOException("工作进程自检超时", e);
             } catch (ExecutionException e) {
-                throw new IOException("工作进程自检失败", e.getCause());
+                throw new IOException("工作进程自检失败");
             } finally {
                 if (child.isAlive()) {
                     child.destroyForcibly().waitFor();
@@ -89,12 +133,22 @@ public final class ProbeProcess {
      */
     private record Scratch(Path directory) implements AutoCloseable {
 
+        static Scratch create() throws IOException {
+            try {
+                return new Scratch(Files.createTempDirectory("folium-probe-"));
+            } catch (IOException e) {
+                throw new IOException("无法创建自检目录");
+            }
+        }
+
         @Override
         public void close() throws IOException {
             try (Stream<Path> entries = Files.walk(directory)) {
                 for (Path entry : entries.sorted(Comparator.reverseOrder()).toList()) {
                     Files.delete(entry);
                 }
+            } catch (IOException | UncheckedIOException e) {
+                throw new IOException("无法清理自检目录");
             }
         }
     }
