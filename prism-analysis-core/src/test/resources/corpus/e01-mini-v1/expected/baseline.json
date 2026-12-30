@@ -1,0 +1,20 @@
+{
+  "corpus": "e01-mini-v1",
+  "workspace": "00000000-0000-4000-8000-000000000001",
+  "scope_id": "0f6359788f31a535e0d29304065ee0ebaf248697f9eb894d92a9b95f47e20659",
+  "input_id": "40c534a49ee9dcce1a0bab083f57355155242219cdaec1b40aaecf21a9e61a82",
+  "automatic_input_id": "9538e6379a94c14476d837fcb2c32276c940648fa6aa2e7a77d04968df59406e",
+  "projection": [["spring.application.name",0,"KNOWN","products",0,32]],
+  "projection_sha256": "3a4f5ebff942c481bcc87b8dcff7379bb32e4cb4cc2f9415ea5ca8ef2edced49",
+  "inventory": {"repositories":2,"modules":2,"services":2,"java":4,"config":1,"clients":1,"requests":1,"calls":2,"controllers":2,"endpoints":3},
+  "edges": {"CONTAINS":2,"JAVA_CALL":2,"DECLARES_REQUEST":1,"TARGET_SERVICE":1,"HTTP_MATCH":1,"HANDLED_BY":3},
+  "caller": "sample.order.OrderLookup.load(sample.order.ProductClient,long)",
+  "calls": {"C1":"F","C2":"F"},
+  "F": {"declaration":"sample.order.ProductClient.find(long)","service":"products","method":"GET","path":"/products/{id}"},
+  "endpoints": {
+    "A":{"handler":"sample.product.ProductController.read(long)","method":"GET","path":"/products/{sku}"},
+    "P":{"handler":"sample.product.ProductController.update(long)","method":"POST","path":"/products/{sku}"},
+    "U":{"handler":"sample.product.AboutController.about()","method":"GET","path":"/about"}
+  },
+  "reverse": {"A":{"requests":["F"],"clientMethods":1,"calls":["C1","C2"],"callers":1},"P":{"calls":[]},"U":{"calls":[]}}
+}

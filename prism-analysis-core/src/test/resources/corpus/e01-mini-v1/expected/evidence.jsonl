@@ -1,0 +1,12 @@
+{"id":"C1","repo_key":"orders","path":"src/main/java/sample/order/OrderLookup.java","line":5,"start_utf16":120,"end_utf16":135,"text":"client.find(id)"}
+{"id":"C2","repo_key":"orders","path":"src/main/java/sample/order/OrderLookup.java","line":5,"start_utf16":137,"end_utf16":152,"text":"client.find(id)"}
+{"id":"service","repo_key":"orders","path":"src/main/java/sample/order/ProductClient.java","line":5,"start_utf16":202,"end_utf16":249,"text":"@FeignClient(name=\"products\", path=\"/products\")"}
+{"id":"F","repo_key":"orders","path":"src/main/java/sample/order/ProductClient.java","line":7,"start_utf16":287,"end_utf16":307,"text":"@GetMapping(\"/{id}\")"}
+{"id":"declaration","repo_key":"orders","path":"src/main/java/sample/order/ProductClient.java","line":8,"start_utf16":311,"end_utf16":352,"text":"String find(@PathVariable(\"id\") long id);"}
+{"id":"controller","repo_key":"products","path":"src/main/java/sample/product/ProductController.java","line":7,"start_utf16":336,"end_utf16":351,"text":"@RestController"}
+{"id":"prefix","repo_key":"products","path":"src/main/java/sample/product/ProductController.java","line":8,"start_utf16":353,"end_utf16":381,"text":"@RequestMapping(\"/products\")"}
+{"id":"A","repo_key":"products","path":"src/main/java/sample/product/ProductController.java","line":10,"start_utf16":419,"end_utf16":440,"text":"@GetMapping(\"/{sku}\")"}
+{"id":"P","repo_key":"products","path":"src/main/java/sample/product/ProductController.java","line":12,"start_utf16":514,"end_utf16":536,"text":"@PostMapping(\"/{sku}\")"}
+{"id":"bean","repo_key":"products","path":"src/main/java/sample/product/AboutController.java","line":4,"start_utf16":136,"end_utf16":160,"text":"@Controller(\"aboutBean\")"}
+{"id":"U","repo_key":"products","path":"src/main/java/sample/product/AboutController.java","line":6,"start_utf16":196,"end_utf16":217,"text":"@GetMapping(\"/about\")"}
+{"id":"name","repo_key":"products","path":"src/main/resources/application.properties","line":1,"start_utf16":0,"end_utf16":32,"text":"spring.application.name=products"}
