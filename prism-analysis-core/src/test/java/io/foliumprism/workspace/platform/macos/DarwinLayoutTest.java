@@ -9,7 +9,7 @@ import org.junit.jupiter.api.condition.OS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * 对照 macOS arm64 SDK 中的 struct stat 和 struct statfs，防止升级依赖后字段错位。
+ * 对照 macOS arm64 SDK 中的 struct stat 和 struct statfs，防止升级依赖后字段错位
  */
 @EnabledOnOs(value = OS.MAC, architectures = "aarch64")
 class DarwinLayoutTest {

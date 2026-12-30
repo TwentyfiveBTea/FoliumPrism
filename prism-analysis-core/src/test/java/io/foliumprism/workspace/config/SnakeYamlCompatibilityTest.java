@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
- * 验证工作区配置依赖的节点类型、错误位置和解析限额。
+ * 验证工作区配置依赖的节点类型、错误位置和解析限额
  */
 class SnakeYamlCompatibilityTest {
 

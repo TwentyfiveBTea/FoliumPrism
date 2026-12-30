@@ -11,7 +11,7 @@ import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-// 初始化阶段的样例夹具依赖 unix:nlink，正式读取另由跨平台契约测试验证。
+// 初始化阶段的样例夹具依赖 unix:nlink，正式读取另由跨平台契约测试验证
 @EnabledOnOs({OS.MAC, OS.LINUX})
 class WorkspaceReadTest {
 

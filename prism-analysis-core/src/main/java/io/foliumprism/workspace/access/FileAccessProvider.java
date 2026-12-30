@@ -7,7 +7,7 @@ import io.foliumprism.workspace.platform.windows.WindowsSecureFileAccess;
 import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.UNSUPPORTED;
 
 /**
- * 按宿主 JVM 的运行环境选择文件访问实现。工作区和目标项目不能指定实现。
+ * 按宿主 JVM 的运行环境选择文件访问实现。工作区和目标项目不能指定实现
  */
 final class FileAccessProvider {
 

@@ -13,7 +13,7 @@ import static com.sun.jna.platform.win32.WinNT.*;
 import static io.foliumprism.workspace.platform.windows.WindowsNtConstants.*;
 
 /**
- * Windows x64 和 ARM64 的文件访问绑定。单独使用嵌套结构体时不会加载 Windows 系统库。
+ * Windows x64 和 ARM64 的文件访问绑定。单独使用嵌套结构体时不会加载 Windows 系统库
  */
 final class WindowsNative {
 
@@ -23,7 +23,7 @@ final class WindowsNative {
     private WindowsNative() {}
 
     /**
-     * 补充 JNA Platform 尚未提供的按句柄查询卷、路径及文件信息的接口。
+     * 补充 JNA Platform 尚未提供的按句柄查询卷、路径及文件信息的接口
      */
     interface Kernel extends Kernel32 {
 
@@ -40,8 +40,8 @@ final class WindowsNative {
     }
 
     /**
-     * 补充 JNA Platform 未封装的 BY_HANDLE_FILE_INFORMATION。
-     * 文件大小和索引用高低两个 DWORD 表示，时间戳保留原始精度。
+     * 补充 JNA Platform 未封装的 BY_HANDLE_FILE_INFORMATION
+     * 文件大小和索引用高低两个 DWORD 表示，时间戳保留原始精度
      */
     @Structure.FieldOrder({"attributes", "created", "accessed", "modified", "volume", "sizeHigh",
             "sizeLow", "links", "indexHigh", "indexLow"})
@@ -60,7 +60,7 @@ final class WindowsNative {
     }
 
     /**
-     * OBJECT_ATTRIBUTES 以父目录句柄为根，名称为指向单个 UTF-16 路径分量的指针。
+     * OBJECT_ATTRIBUTES 以父目录句柄为根，名称为指向单个 UTF-16 路径分量的指针
      */
     @Structure.FieldOrder({"length", "root", "name", "attributes", "securityDescriptor", "securityQuality"})
     public static final class ObjectAttributes extends Structure {
@@ -74,12 +74,12 @@ final class WindowsNative {
     }
 
     /**
-     * 将已校验的单个路径分量封装为相对于父目录句柄的 NT 对象名。
-     * 名称缓冲区和状态块仅在同步调用期间有效。返回原始 NTSTATUS，由句柄层处理失败。
+     * 将已校验的单个路径分量封装为相对于父目录句柄的 NT 对象名
+     * 名称缓冲区和状态块仅在同步调用期间有效。返回原始 NTSTATUS，由句柄层处理失败
      */
     static int openRelative(HANDLEByReference child, HANDLE parent, String component, int access) {
         int length = component.length() * Character.BYTES;
-        // IO_STATUS_BLOCK 的两个字段均占一个指针宽度，仅用于接收本机调用结果。
+        // IO_STATUS_BLOCK 的两个字段均占一个指针宽度，仅用于接收本机调用结果
         try (Memory text = new Memory(length + Character.BYTES);
              Memory status = new Memory(2L * Native.POINTER_SIZE)) {
             text.setWideString(0, component);

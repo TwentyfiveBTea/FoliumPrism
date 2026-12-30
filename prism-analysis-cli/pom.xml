@@ -14,7 +14,7 @@
     <artifactId>prism-analysis-cli</artifactId>
 
     <dependencies>
-        <!-- 通过 Core 启动 Worker，不把 Worker 加入宿主类路径。 -->
+        <!-- 通过 Core 启动 Worker，不把 Worker 加入宿主类路径 -->
         <dependency>
             <groupId>io.foliumprism</groupId>
             <artifactId>prism-analysis-core</artifactId>
@@ -34,13 +34,13 @@
 
     <build>
         <plugins>
-            <!-- 记录本模块的运行类路径，供分装校验。 -->
+            <!-- 记录本模块的运行类路径，供分装校验 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-dependency-plugin</artifactId>
             </plugin>
 
-            <!-- 分开组装宿主和工作进程的依赖目录。 -->
+            <!-- 分开组装宿主和工作进程的依赖目录 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-assembly-plugin</artifactId>
@@ -63,7 +63,7 @@
                 </executions>
             </plugin>
 
-            <!-- 在分装目录执行独立进程集成测试。 -->
+            <!-- 在分装目录执行独立进程集成测试 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>

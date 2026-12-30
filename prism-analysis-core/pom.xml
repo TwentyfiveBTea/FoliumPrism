@@ -28,7 +28,7 @@
             <artifactId>json-schema-validator</artifactId>
         </dependency>
 
-        <!-- 在同一个文件描述符上校验身份并读取。 -->
+        <!-- 在同一个文件描述符上校验身份并读取 -->
         <dependency>
             <groupId>net.java.dev.jna</groupId>
             <artifactId>jna</artifactId>
@@ -48,7 +48,7 @@
             <artifactId>org.eclipse.jgit</artifactId>
         </dependency>
 
-        <!-- 只依赖日志门面，由调用方选择实现。 -->
+        <!-- 只依赖日志门面，由调用方选择实现 -->
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>

@@ -7,7 +7,7 @@ import java.nio.ByteBuffer;
 import java.util.List;
 
 /**
- * macOS 本地 APFS 的工作区访问实现。原生描述符的打开、身份校验和释放由 DarwinHandle 管理。
+ * macOS 本地 APFS 的工作区访问实现。原生描述符的打开、身份校验和释放由 DarwinHandle 管理
  */
 public final class MacOsSecureFileAccess implements SecureFileAccess {
 

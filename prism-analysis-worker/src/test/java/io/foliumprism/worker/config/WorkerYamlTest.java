@@ -22,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 在工作进程模块的独立类路径上检查目标 YAML 的解析能力与限制。
+ * 在工作进程模块的独立类路径上检查目标 YAML 的解析能力与限制
  */
 class WorkerYamlTest {
 
@@ -69,7 +69,7 @@ class WorkerYamlTest {
 
     @Test
     void exposesScalarAnchorsAliasesAndMergeKeysBeforeConstruction() {
-        // 集合别名限额不覆盖标量别名，须在构造对象前识别原始事件。
+        // 集合别名限额不覆盖标量别名，须在构造对象前识别原始事件
         Iterable<Event> events = new Parse(SETTINGS).parseString("name: &v 甲\ncopy: *v\n<<: {name: 乙}");
         List<Event> nodes = StreamSupport.stream(events.spliterator(), false).toList();
 

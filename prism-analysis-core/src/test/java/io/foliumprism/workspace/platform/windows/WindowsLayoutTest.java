@@ -9,7 +9,7 @@ import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * 在 64 位 JVM 上用合成数据核对结构布局，不加载 Windows 系统库。
+ * 在 64 位 JVM 上用合成数据核对结构布局，不加载 Windows 系统库
  */
 @EnabledIfSystemProperty(named = "os.arch", matches = "amd64|x86_64|aarch64")
 class WindowsLayoutTest {

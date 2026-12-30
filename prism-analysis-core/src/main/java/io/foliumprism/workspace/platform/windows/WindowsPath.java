@@ -7,7 +7,7 @@ import java.util.regex.Pattern;
 import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.INVALID_PATH;
 
 /**
- * 只接收普通本地盘符路径。在调用系统接口前排除设备名、网络路径、备用数据流及歧义别名。
+ * 只接收普通本地盘符路径。在调用系统接口前排除设备名、网络路径、备用数据流及歧义别名
  */
 final class WindowsPath {
 

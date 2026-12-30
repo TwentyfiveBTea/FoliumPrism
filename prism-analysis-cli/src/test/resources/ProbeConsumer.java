@@ -5,7 +5,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 
 /**
- * 由独立 JDK 进程从源文件启动，只提供 SDK 运行依赖。
+ * 由独立 JDK 进程从源文件启动，只提供 SDK 运行依赖
  */
 class ProbeConsumer {
 

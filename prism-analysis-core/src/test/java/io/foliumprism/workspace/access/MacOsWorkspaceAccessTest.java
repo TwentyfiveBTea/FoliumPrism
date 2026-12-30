@@ -49,7 +49,7 @@ class MacOsWorkspaceAccessTest extends WorkspaceDirectories {
                     do {
                         Files.move(target, parked);
                         if (target == parent) {
-                            // 此时目录已经移出授权根。旧句柄不能读到移出后才放入的文件。
+                            // 此时目录已经移出授权根。旧句柄不能读到移出后才放入的文件
                             Files.move(parked.resolve("User.java"), original);
                             Files.move(movedBarrier, parked.resolve("User.java"));
                         }

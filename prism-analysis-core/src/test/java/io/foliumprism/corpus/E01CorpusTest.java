@@ -20,7 +20,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * 只校验公开样例与独立标准答案的原始字节、固定清单和位置，不调用产品分析器。
+ * 只校验公开样例与独立标准答案的原始字节、固定清单和位置，不调用产品分析器
  */
 class E01CorpusTest {
 
@@ -39,7 +39,7 @@ class E01CorpusTest {
                 assertTrue(found.add(path), path);
                 byte[] bytes = resource("input/" + path);
                 if (path.equals(PROPERTIES)) {
-                    // 清单中的配置摘要只代表投影，原始测试文件需单独核对。
+                    // 清单中的配置摘要只代表投影，原始测试文件需单独核对
                     assertEquals(34, bytes.length);
                     assertEquals("adae6d1d0b49b251fb4199d77d178a31de939c479eb2ae2e283989b1ae7bb363", hash(bytes));
                 } else {
@@ -109,7 +109,7 @@ class E01CorpusTest {
                 Map.of("mode", "EXPLICIT_MAIN"), List.of("e01.direct"))));
         assertEquals(answer.get("scope_id").asString(), scope);
 
-        // 直接使用顺序已固定的向量，不在测试层实现通用清单规范化。
+        // 直接使用顺序已固定的向量，不在测试层实现通用清单规范化
         ObjectNode manifest = manifest();
         assertEquals(1264, JSON.writeValueAsBytes(manifest).length);
         assertEquals(hash(projection), manifest.at("/repositories/1/files/2/3").asString());

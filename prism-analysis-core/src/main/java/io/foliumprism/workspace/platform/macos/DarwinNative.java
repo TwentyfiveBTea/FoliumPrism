@@ -8,7 +8,7 @@ import com.sun.jna.platform.mac.SystemB.Statfs;
 import com.sun.jna.platform.unix.LibCAPI;
 
 /**
- * macOS 文件访问的 JNA 接口与内存布局。首次访问 LIB 时才解析进程中的系统库符号。
+ * macOS 文件访问的 JNA 接口与内存布局。首次访问 LIB 时才解析进程中的系统库符号
  */
 final class DarwinNative {
 
@@ -17,7 +17,7 @@ final class DarwinNative {
     private DarwinNative() {}
 
     /**
-     * 复用 JNA Platform 的用户和描述符接口，补充按目录打开、状态检查与 ACL 操作。
+     * 复用 JNA Platform 的用户和描述符接口，补充按目录打开、状态检查与 ACL 操作
      */
     interface LibC extends Library, LibCAPI {
 
@@ -33,7 +33,7 @@ final class DarwinNative {
 
     /**
      * macOS arm64 的 struct stat。JNA 按 SDK 的字段顺序和原生对齐规则映射，
-     * 保留不参与身份比较的字段，保证系统调用写入完整结构。
+     * 保留不参与身份比较的字段，保证系统调用写入完整结构
      */
     @Structure.FieldOrder({"device", "mode", "links", "inode", "owner", "group", "specialDevice",
             "accessSeconds", "accessNanos", "modifiedSeconds", "modifiedNanos", "changedSeconds",

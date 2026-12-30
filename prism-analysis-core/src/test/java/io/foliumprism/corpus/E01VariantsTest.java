@@ -25,7 +25,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * 核对样例输入与预期的一一对应关系。状态描述静态请求判定，调用数单独记录。
+ * 核对样例输入与预期的一一对应关系。状态描述静态请求判定，调用数单独记录
  */
 class E01VariantsTest {
 
@@ -132,7 +132,7 @@ class E01VariantsTest {
     }
 
     /**
-     * 仅用于锁定测试目录的相对路径和文件字节，与产品的范围标识及配置投影分开。
+     * 仅用于锁定测试目录的相对路径和文件字节，与产品的范围标识及配置投影分开
      */
     private static String fingerprint(Path root) throws Exception {
         TreeMap<String, Path> files = new TreeMap<>();

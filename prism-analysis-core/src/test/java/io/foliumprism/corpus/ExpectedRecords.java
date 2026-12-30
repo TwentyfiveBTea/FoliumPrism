@@ -14,7 +14,7 @@ import java.util.List;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
- * 逐行读取测试标准答案。拒绝重复字段、缺失字段或同一行的多个值，避免读入不完整的预期。
+ * 逐行读取测试标准答案。拒绝重复字段、缺失字段或同一行的多个值，避免读入不完整的预期
  */
 final class ExpectedRecords {
 

@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 验证仅含 JSON 的校验器能在受限资源和执行预算下处理 2020-12 模式。
+ * 验证仅含 JSON 的校验器能在受限资源和执行预算下处理 2020-12 模式
  */
 class SchemaCompatibilityTest {
 
@@ -45,7 +45,7 @@ class SchemaCompatibilityTest {
             builder -> builder.schemaLoader(loader -> loader
                     .fetchRemoteResources(false)
                     .allow(iri -> SCHEMAS.containsKey(iri.toString()))
-                    // 此观测点位于许可检查之后、内置类路径查找之前。
+                    // 此观测点位于许可检查之后、内置类路径查找之前
                     .schemaIdResolvers(ids -> ids.add(iri -> {
                         resolutions.add(iri.toString());
                         return null;

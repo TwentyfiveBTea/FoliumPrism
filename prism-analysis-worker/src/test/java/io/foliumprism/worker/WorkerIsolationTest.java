@@ -25,7 +25,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * 仅用虚构屏障验证本机实验策略。普通 JVM 作阳性对照，实验结果不参与产品授权。
+ * 仅用虚构屏障验证本机实验策略。普通 JVM 作阳性对照，实验结果不参与产品授权
  */
 @EnabledOnOs(value = OS.MAC, architectures = "aarch64")
 @Timeout(40)
@@ -116,7 +116,7 @@ class WorkerIsolationTest {
     }
 
     /**
-     * 独立测试 JVM 只探测预制文件和回环监听端口。不会随 Worker 打包。
+     * 独立测试 JVM 只探测预制文件和回环监听端口。不会随 Worker 打包
      */
     public static class Fixture {
 
@@ -125,7 +125,7 @@ class WorkerIsolationTest {
             ASTParser parser = WorkerProbe.newParser();
             parser.setSource(Files.readString(input).toCharArray());
             CompilationUnit unit = (CompilationUnit) parser.createAST(null);
-            // macOS 在空环境启动 JVM 后会自行补入此编码变量。
+            // macOS 在空环境启动 JVM 后会自行补入此编码变量
             if (unit.types().size() != 1 || System.getenv().keySet().stream()
                     .anyMatch(key -> !key.equals("__CF_USER_TEXT_ENCODING"))) {
                 System.exit(1);

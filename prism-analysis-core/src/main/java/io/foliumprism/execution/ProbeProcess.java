@@ -27,7 +27,7 @@ import java.util.stream.Stream;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
- * 只对可信构建目录执行一次固定自检。独立类路径和空环境不能替代操作系统沙箱。
+ * 只对可信构建目录执行一次固定自检。独立类路径和空环境不能替代操作系统沙箱
  */
 public final class ProbeProcess {
 
@@ -45,7 +45,7 @@ public final class ProbeProcess {
     private ProbeProcess() {}
 
     /**
-     * 自检只允许 Core 所在受信分装目录的配套库，不接受工作区指定的类路径。
+     * 自检只允许 Core 所在受信分装目录的配套库，不接受工作区指定的类路径
      */
     public static String verify() throws IOException, InterruptedException {
         return launch(bundledLibrary());
@@ -65,7 +65,7 @@ public final class ProbeProcess {
     }
 
     /**
-     * 用宿主自身的 JDK 启动受信构建产物，禁止继承宿主类路径。
+     * 用宿主自身的 JDK 启动受信构建产物，禁止继承宿主类路径
      *
      * @param library 同一构建目录中的工作进程库目录
      * @return 通过检验的单行数据
@@ -98,7 +98,7 @@ public final class ProbeProcess {
 
     /**
      * 输出有上限，错误流与协议分离。读取和进程退出共享同一个超时预算，
-     * 即使子进程不关闭管道或提前关闭输出也能结束等待。
+     * 即使子进程不关闭管道或提前关闭输出也能结束等待
      */
     static String exchange(List<String> command, Duration timeout) throws IOException, InterruptedException {
         try (Scratch scratch = Scratch.create()) {
@@ -129,7 +129,7 @@ public final class ProbeProcess {
     }
 
     /**
-     * 只清理本次创建的目录。默认不跟随符号链接，清理失败也保留原始异常。
+     * 只清理本次创建的目录。默认不跟随符号链接，清理失败也保留原始异常
      */
     private record Scratch(Path directory) implements AutoCloseable {
 
@@ -175,7 +175,7 @@ public final class ProbeProcess {
             }
             return JSON.writeValueAsString(result);
         } catch (JacksonException e) {
-            // 解析器的异常消息可能包含原始输入，不向宿主传播该内容。
+            // 解析器的异常消息可能包含原始输入，不向宿主传播该内容
             throw new IOException("工作进程响应格式错误");
         }
     }

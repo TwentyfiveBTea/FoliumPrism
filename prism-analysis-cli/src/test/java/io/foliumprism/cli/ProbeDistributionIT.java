@@ -33,7 +33,7 @@ class ProbeDistributionIT {
     Path temp;
 
     /**
-     * 启动进程之前先核对两个完整目录。预期取自 Maven 运行依赖，与分装规则独立。
+     * 启动进程之前先核对两个完整目录。预期取自 Maven 运行依赖，与分装规则独立
      */
     @BeforeAll
     static void checkStagedJars() throws IOException {

@@ -14,7 +14,7 @@
     <artifactId>prism-analysis-worker</artifactId>
 
     <dependencies>
-        <!-- Java 源码解析，JDT 只进入独立工作进程。 -->
+        <!-- Java 源码解析，JDT 只进入独立工作进程 -->
         <dependency>
             <groupId>org.eclipse.jdt</groupId>
             <artifactId>org.eclipse.jdt.core</artifactId>
@@ -37,7 +37,7 @@
 
     <build>
         <plugins>
-            <!-- 记录本模块的运行类路径，供分装校验。 -->
+            <!-- 记录本模块的运行类路径，供分装校验 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-dependency-plugin</artifactId>

@@ -16,7 +16,7 @@
             <binaries>
                 <outputDirectory>worker/lib</outputDirectory>
                 <unpack>false</unpack>
-                <!-- Assembly 3.8 同时收集当前项目与选中模块的依赖，按工作进程的依赖范围筛选。 -->
+                <!-- Assembly 3.8 同时收集当前项目与选中模块的依赖，按工作进程的依赖范围筛选 -->
                 <dependencySets>
                     <dependencySet>
                         <outputDirectory>worker/lib</outputDirectory>

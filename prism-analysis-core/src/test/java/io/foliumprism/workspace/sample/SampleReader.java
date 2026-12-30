@@ -8,8 +8,8 @@ import java.nio.file.Path;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 /**
- * 仅在宿主独占、不会并发替换的临时目录内读取单层样例。
- * 这里不接受目标仓库，单次路径检查无法防止不受信目录被并发替换。
+ * 仅在宿主独占、不会并发替换的临时目录内读取单层样例
+ * 这里不接受目标仓库，单次路径检查无法防止不受信目录被并发替换
  */
 final class SampleReader {
 

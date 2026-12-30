@@ -14,7 +14,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * 用真实目录操作验证虚构双仓的宿主权限，始终不向 Worker 传入源码。
+ * 用真实目录操作验证虚构双仓的宿主权限，始终不向 Worker 传入源码
  */
 @EnabledIf("hasFileAccess")
 class E01WorkspaceTest extends WorkspaceDirectories {

@@ -24,7 +24,7 @@ import tools.jackson.databind.node.ObjectNode;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
- * 仅用内置样例验证工作进程的 JDT 和 JSON 依赖，不接受外部源码或路径。
+ * 仅用内置样例验证工作进程的 JDT 和 JSON 依赖，不接受外部源码或路径
  */
 public final class WorkerProbe {
 
@@ -47,8 +47,8 @@ public final class WorkerProbe {
     }
 
     /**
-     * 无参数启动，从标准输入接收一行自检请求，读至 EOF 后输出一行 JSON。
-     * 请求无效或自检失败时以非零状态退出，不回显输入内容。
+     * 无参数启动，从标准输入接收一行自检请求，读至 EOF 后输出一行 JSON
+     * 请求无效或自检失败时以非零状态退出，不回显输入内容
      */
     public static void main(String[] args) {
         try {
@@ -90,7 +90,7 @@ public final class WorkerProbe {
         options.put(JavaCore.COMPILER_PB_ENABLE_PREVIEW_FEATURES, JavaCore.DISABLED);
         ASTParser parser = ASTParser.newParser(AST.getJLSLatest());
         parser.setCompilerOptions(options);
-        // 仅解析传入的字符，不配置目标类路径或解析外部绑定。
+        // 仅解析传入的字符，不配置目标类路径或解析外部绑定
         parser.setResolveBindings(false);
         return parser;
     }

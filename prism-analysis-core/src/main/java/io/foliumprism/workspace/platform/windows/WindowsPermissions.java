@@ -15,7 +15,7 @@ import static com.sun.jna.platform.win32.WinNT.TOKEN_INFORMATION_CLASS.TokenUser
 import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.*;
 
 /**
- * 直接核对目录句柄的所有者和 DACL。只有当前进程用户独占的目录才可作为暂存或输出根。
+ * 直接核对目录句柄的所有者和 DACL。只有当前进程用户独占的目录才可作为暂存或输出根
  */
 final class WindowsPermissions {
 
@@ -62,7 +62,7 @@ final class WindowsPermissions {
             try {
                 checkOwnerAndAcl(directory, user.User.Sid);
             } finally {
-                // SID 指向令牌缓冲区内部，比较完成之前必须保留整个缓冲区。
+                // SID 指向令牌缓冲区内部，比较完成之前必须保留整个缓冲区
                 Reference.reachabilityFence(user);
             }
         }
@@ -86,7 +86,7 @@ final class WindowsPermissions {
     }
 
     /**
-     * 逐项核对显式和继承的授权。拒绝项不增加权限，不能识别的授权形式一律拒绝。
+     * 逐项核对显式和继承的授权。拒绝项不增加权限，不能识别的授权形式一律拒绝
      */
     private static void checkEntries(ACL acl, PSID user) throws WorkspaceException {
         int count = Short.toUnsignedInt(acl.AceCount);

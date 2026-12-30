@@ -74,7 +74,7 @@ class ProbeProcessTest {
     }
 
     /**
-     * 独立 JVM 故障样例。正向的 JDT 调用另由真实分装目录验收。
+     * 独立 JVM 故障样例。正向的 JDT 调用另由真实分装目录验收
      */
     public static class Fixture {
 
@@ -85,7 +85,7 @@ class ProbeProcessTest {
                 System.exit(2);
             }
             System.err.println("SYNTHETIC_PRIVATE");
-            // Worker 协议固定使用 LF，不能让宿主的行分隔符改变测试帧。
+            // Worker 协议固定使用 LF，不能让宿主的行分隔符改变测试帧
             String row = RESPONSE;
             switch (args[0]) {
                 case "valid" -> System.out.print(row + "\n");

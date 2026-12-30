@@ -25,7 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * 用小限额验证 Jackson 的输入边界，并复核校验器使用的树模型。
+ * 用小限额验证 Jackson 的输入边界，并复核校验器使用的树模型
  */
 class JacksonCompatibilityTest {
 

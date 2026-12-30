@@ -12,8 +12,8 @@ import java.util.List;
 import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.*;
 
 /**
- * Windows 本地固定盘 NTFS 的文件访问实现。只在 Windows 主机实际访问时加载本机库。
- * 每次操作从盘符根逐级打开目录，返回前关闭所有句柄。
+ * Windows 本地固定盘 NTFS 的文件访问实现。只在 Windows 主机实际访问时加载本机库
+ * 每次操作从盘符根逐级打开目录，返回前关闭所有句柄
  */
 public final class WindowsSecureFileAccess implements SecureFileAccess {
 
@@ -55,7 +55,7 @@ public final class WindowsSecureFileAccess implements SecureFileAccess {
 
     /**
      * 保持各级目录句柄打开且不共享删除权限。核对授权根后再继续下探，
-     * 文件内容、身份和链接数均通过同一文件句柄读取。
+     * 文件内容、身份和链接数均通过同一文件句柄读取
      */
     private ByteBuffer read(Path path, ReadRequest request, int index, WindowsHandle parent)
             throws WorkspaceException {

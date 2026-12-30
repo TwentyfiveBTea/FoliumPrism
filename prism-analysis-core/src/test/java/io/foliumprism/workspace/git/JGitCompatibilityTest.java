@@ -31,7 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
- * 验证 JGit 显式指定元数据目录时的读取边界。临时替换进程级配置读取器，避免读取用户配置。
+ * 验证 JGit 显式指定元数据目录时的读取边界。临时替换进程级配置读取器，避免读取用户配置
  */
 @Isolated
 class JGitCompatibilityTest {
@@ -59,7 +59,7 @@ class JGitCompatibilityTest {
             }
         });
 
-        // 直接写入临时对象库，避免调用提交命令、钩子或工作树过滤器。
+        // 直接写入临时对象库，避免调用提交命令、钩子或工作树过滤器
         Path git = root.resolve(".git");
         Files.createDirectories(git.resolve("objects"));
         Files.createDirectories(git.resolve("refs/heads"));

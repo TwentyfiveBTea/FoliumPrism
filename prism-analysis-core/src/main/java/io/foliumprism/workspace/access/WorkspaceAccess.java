@@ -16,7 +16,7 @@ import java.util.regex.Pattern;
 import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.*;
 
 /**
- * 宿主单次任务的目录授权。只接受明确指定的物理目录，临时和输出目录不授予源码读取权。
+ * 宿主单次任务的目录授权。只接受明确指定的物理目录，临时和输出目录不授予源码读取权
  */
 final class WorkspaceAccess {
 
@@ -42,7 +42,7 @@ final class WorkspaceAccess {
     }
 
     /**
-     * 仓库分析必须在首次打开目录前核验隔离能力。实验策略、环境变量和仓库配置都不能授予资格。
+     * 仓库分析必须在首次打开目录前核验隔离能力。实验策略、环境变量和仓库配置都不能授予资格
      */
     static WorkspaceAccess forAnalysis(Path input, Path scratch, Path output) throws WorkspaceException {
         if (!WorkerInput.REPOSITORY.isSupported()) {
@@ -51,7 +51,7 @@ final class WorkspaceAccess {
         return authorize(input, scratch, output);
     }
 
-    // 独立验证宿主读写边界，不启动解析器。分析入口只走 forAnalysis。
+    // 独立验证宿主读写边界，不启动解析器。分析入口只走 forAnalysis
     static WorkspaceAccess authorize(Path input, Path scratch, Path output) throws WorkspaceException {
         SecureFileAccess files = FileAccessProvider.current();
         Root source = root(files, input, false);
@@ -64,7 +64,7 @@ final class WorkspaceAccess {
     }
 
     /**
-     * 只为任务内的静态处理提供只读视图。没有返回原路径、执行程序或写文件的能力。
+     * 只为任务内的静态处理提供只读视图。没有返回原路径、执行程序或写文件的能力
      */
     InputSnapshot read(Path relative) throws WorkspaceException {
         if (relative == null || relative.getFileSystem() != FileSystems.getDefault() || relative.getRoot() != null

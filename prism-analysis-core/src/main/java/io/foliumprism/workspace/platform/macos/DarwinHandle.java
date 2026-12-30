@@ -21,14 +21,14 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
  * 限于 macOS arm64 的本地 APFS。所有路径都从已打开的目录逐段解析，
- * 不把验证过的路径交回普通文件 API。其他平台没有经过验证的实现时拒绝访问。
+ * 不把验证过的路径交回普通文件 API。其他平台没有经过验证的实现时拒绝访问
  */
 final class DarwinHandle implements AutoCloseable {
 
     private record MacIdentity(int device, long inode, long birthSeconds, long birthNanos) implements Identity {}
 
     /**
-     * 只比较身份、权限和版本，排除读取会改变的访问时间。
+     * 只比较身份、权限和版本，排除读取会改变的访问时间
      */
     private record Status(MacIdentity identity, int mode, int links, int owner, long size,
                           long modifiedSeconds, long modifiedNanos, long changedSeconds, long changedNanos) {
@@ -68,7 +68,7 @@ final class DarwinHandle implements AutoCloseable {
     }
 
     /**
-     * 重新打开授权时的物理根，逐段确认文件身份并在读取后反向核对每一段的绑定。
+     * 重新打开授权时的物理根，逐段确认文件身份并在读取后反向核对每一段的绑定
      */
     static ByteBuffer read(Path root, Identity expected, Path relative, int limit) throws WorkspaceException {
         try (DarwinHandle source = new DarwinHandle(DarwinNative.LIB, AT_FDCWD, root.toString(),
@@ -84,8 +84,8 @@ final class DarwinHandle implements AutoCloseable {
     }
 
     /**
-     * 每段都从授权根解析，避免父目录移出后继续用旧句柄打开其子文件。
-     * 打开前排除特殊文件，用同一描述符核对身份、拷贝和复验，逐级复核名称绑定。
+     * 每段都从授权根解析，避免父目录移出后继续用旧句柄打开其子文件
+     * 打开前排除特殊文件，用同一描述符核对身份、拷贝和复验，逐级复核名称绑定
      */
     private ByteBuffer read(Path path, int depth, int device, int limit) throws WorkspaceException {
         String name = path.subpath(0, depth).toString();
@@ -160,7 +160,7 @@ final class DarwinHandle implements AutoCloseable {
     }
 
     /**
-     * 仅接受系统明确报告没有扩展 ACL 的目录。继承规则或无法核实的 ACL 一律拒绝。
+     * 仅接受系统明确报告没有扩展 ACL 的目录。继承规则或无法核实的 ACL 一律拒绝
      */
     private boolean hasExtendedAcl() throws WorkspaceException {
         Pointer acl = lib.acl_get_fd(fd);

@@ -17,7 +17,7 @@ import java.util.EnumSet;
 import java.util.List;
 
 /**
- * 为文件访问契约测试创建真实的独占临时目录，测试本身不依赖平台权限表示。
+ * 为文件访问契约测试创建真实的独占临时目录，测试本身不依赖平台权限表示
  */
 abstract class WorkspaceDirectories {
 

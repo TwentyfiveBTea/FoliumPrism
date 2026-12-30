@@ -10,7 +10,7 @@
     <packaging>pom</packaging>
     <name>FoliumPrism</name>
 
-    <!-- Worker 先于 CLI 打包，供 CLI 分装本轮构建产物。 -->
+    <!-- Worker 先于 CLI 打包，供 CLI 分装本轮构建产物 -->
     <modules>
         <module>prism-analysis-core</module>
         <module>prism-analysis-worker</module>
@@ -54,10 +54,10 @@
         <commons-beanutils.version>1.11.0</commons-beanutils.version>
     </properties>
 
-    <!-- 统一版本与排除项，运行依赖由各模块按需声明。 -->
+    <!-- 统一版本与排除项，运行依赖由各模块按需声明 -->
     <dependencyManagement>
         <dependencies>
-            <!-- 通过 BOM 对齐 JUnit 与 Jackson 各自的组件版本。 -->
+            <!-- 通过 BOM 对齐 JUnit 与 Jackson 各自的组件版本 -->
             <dependency>
                 <groupId>org.junit</groupId>
                 <artifactId>junit-bom</artifactId>
@@ -128,7 +128,7 @@
                 <version>${picocli.version}</version>
             </dependency>
 
-            <!-- 内部模块与当前工程使用同一版本。 -->
+            <!-- 内部模块与当前工程使用同一版本 -->
             <dependency>
                 <groupId>io.foliumprism</groupId>
                 <artifactId>prism-analysis-core</artifactId>
@@ -137,7 +137,7 @@
         </dependencies>
     </dependencyManagement>
 
-    <!-- 所有子模块共用 JUnit，仅用于测试。 -->
+    <!-- 所有子模块共用 JUnit，仅用于测试 -->
     <dependencies>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
@@ -147,14 +147,14 @@
     </dependencies>
 
     <build>
-        <!-- 统一插件版本和通用配置，分装与集成测试由 CLI 启用。 -->
+        <!-- 统一插件版本和通用配置，分装与集成测试由 CLI 启用 -->
         <pluginManagement>
             <plugins>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-clean-plugin</artifactId>
                     <version>${maven-clean-plugin.version}</version>
-                    <!-- 保持各插件的主版本，覆盖 GHSA-6fmv-xxpf-w3cw 涉及的旧版。 -->
+                    <!-- 保持各插件的主版本，覆盖 GHSA-6fmv-xxpf-w3cw 涉及的旧版 -->
                     <dependencies>
                         <dependency>
                             <groupId>org.codehaus.plexus</groupId>
@@ -197,7 +197,7 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-assembly-plugin</artifactId>
                     <version>${maven-assembly-plugin.version}</version>
-                    <!-- 与 JAR 插件使用同版归档库，避免带入 aircompressor 0.27。 -->
+                    <!-- 与 JAR 插件使用同版归档库，避免带入 aircompressor 0.27 -->
                     <dependencies>
                         <dependency>
                             <groupId>org.codehaus.plexus</groupId>
@@ -223,7 +223,7 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-dependency-plugin</artifactId>
                     <version>${maven-dependency-plugin.version}</version>
-                    <!-- 仅覆盖构建插件的 BeanUtils 1.9.4，修复 GHSA-wxr5-93ph-8wr9。 -->
+                    <!-- 仅覆盖构建插件的 BeanUtils 1.9.4，修复 GHSA-wxr5-93ph-8wr9 -->
                     <dependencies>
                         <dependency>
                             <groupId>commons-beanutils</groupId>

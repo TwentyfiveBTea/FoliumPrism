@@ -14,7 +14,7 @@ import java.util.concurrent.Callable;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
- * 仅提供初始化自检与帮助，不接受工作区、源码及外部进程路径。
+ * 仅提供初始化自检与帮助，不接受工作区、源码及外部进程路径
  */
 @Command(name = "prism-analysis", description = "FoliumPrism 工程自检")
 public final class PrismCli implements Callable<Integer> {
@@ -29,7 +29,7 @@ public final class PrismCli implements Callable<Integer> {
     private CommandSpec spec;
 
     /**
-     * 成功返回 0，自检失败返回 1，参数有误返回 2。
+     * 成功返回 0，自检失败返回 1，参数有误返回 2
      */
     public static void main(String[] args) {
         System.exit(execute(new PrintWriter(System.out, true, UTF_8),

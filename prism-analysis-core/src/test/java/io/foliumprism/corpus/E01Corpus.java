@@ -12,7 +12,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.StandardOpenOption.CREATE_NEW;
 
 /**
- * 将受信的虚构双仓样例还原到测试私有目录。变体只引用固定资源，不读取答案或分析器输出。
+ * 将受信的虚构双仓样例还原到测试私有目录。变体只引用固定资源，不读取答案或分析器输出
  */
 public final class E01Corpus {
 
@@ -47,7 +47,7 @@ public final class E01Corpus {
         };
         switch (id) {
             case "F01", "F03" -> {
-                // 缩小范围时仍保留未选择的根。
+                // 缩小范围时仍保留未选择的根
             }
             case "F15" -> reverseRepositories();
             case "F01-auto" -> replace(CONFIG, BINDING, "");
@@ -159,7 +159,7 @@ public final class E01Corpus {
     }
 
     /**
-     * 在已创建的测试私有空目录下新建独立副本。返回本次选择，未选中的仓库仍保留在磁盘上。
+     * 在已创建的测试私有空目录下新建独立副本。返回本次选择，未选中的仓库仍保留在磁盘上
      */
     public static List<String> prepare(Path directory, String id) throws IOException {
         E01Corpus corpus = new E01Corpus(id);

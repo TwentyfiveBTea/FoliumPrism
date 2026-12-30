@@ -16,8 +16,8 @@ import static io.foliumprism.workspace.platform.windows.WindowsNative.KERNEL;
 import static io.foliumprism.workspace.platform.windows.WindowsNtConstants.DOS_PREFIX;
 
 /**
- * 管理单个 Windows 磁盘句柄。目录和文件均只允许共享读取，禁止跟随重解析点。
- * 目录写权限只用于访问预检，不创建或修改文件。
+ * 管理单个 Windows 磁盘句柄。目录和文件均只允许共享读取，禁止跟随重解析点
+ * 目录写权限只用于访问预检，不创建或修改文件
  */
 final class WindowsHandle implements AutoCloseable {
 
@@ -84,7 +84,7 @@ final class WindowsHandle implements AutoCloseable {
     }
 
     /**
-     * 只解析父句柄下的一个名称。绝对路径仅用于核对，不能用来重新打开子项。
+     * 只解析父句柄下的一个名称。绝对路径仅用于核对，不能用来重新打开子项
      */
     private WindowsHandle openChild(Path name, int access, boolean directory) throws WorkspaceException {
         String component = name.toString();
@@ -147,7 +147,7 @@ final class WindowsHandle implements AutoCloseable {
         return Status.from(info);
     }
 
-    // 拒绝短名称、路径重定向和无法核对的别名。盘符允许大小写差异。
+    // 拒绝短名称、路径重定向和无法核对的别名。盘符允许大小写差异
     private void verifyName() throws WorkspaceException {
         String expected = DOS_PREFIX + path;
         char[] actual = new char[expected.length() + 1];
