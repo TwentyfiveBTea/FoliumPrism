@@ -76,4 +76,6 @@ Core 使用 JNA 和 JNA Platform 5.16.0。`DarwinNative` 和 `WindowsNative` 复
 
 [Worker 隔离测试](prism-analysis-worker/src/test/java/io/foliumprism/worker/WorkerIsolationTest.java)使用普通 JVM 和 macOS 实验策略对照，探测虚构屏障文件、本机回环连接、子进程和输入写入。实验只在测试代码中调用 `sandbox-exec`，无法据此确认正式分发的隔离能力。
 
+**05-A 正式 Worker 安全隔离与真实项目访问准入** 安排在步骤 05 固定输入之后、步骤 06 建立语义模型之前。只有对应平台组合通过隔离验收、取得当次项目授权并通过运行时检查，宿主才可读取指定仓库。Worker 只接收本次任务的模块只读副本。
+
 本项目采用 [Apache License 2.0](LICENSE)。
