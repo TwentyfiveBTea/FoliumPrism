@@ -1,0 +1,27 @@
+config_version: 1
+workspace_id: "00000000-0000-4000-8000-000000000001"
+name: demo
+dataset: main
+environment: local
+
+repositories:
+  - repo_key: orders
+    root: "../Order Service"
+    module_key: app
+    source_root: src/main/java
+    config_files: []
+  - repo_key: products
+    root: "../Product Service"
+    module_key: app
+    source_root: src/main/java
+    config_files:
+      - src/main/resources/application.properties
+
+bindings:
+  - repo_key: orders
+    service_name: orders
+  - repo_key: products
+    service_name: products
+
+capabilities:
+  - e01.direct

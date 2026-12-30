@@ -1,0 +1,6 @@
+# 保留虚构输入的原始 CRLF 字节，避免检出时改写源码位置及摘要。
+*.java -text whitespace=cr-at-eol
+*.properties -text whitespace=cr-at-eol
+*.json text eol=lf
+*.jsonl text eol=lf
+*.yaml text eol=lf
