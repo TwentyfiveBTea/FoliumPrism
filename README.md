@@ -26,7 +26,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ## 模块与验证范围
 
-- `prism-analysis-core` 负责工作区访问约束和任务编排，并提供 Java 自检入口，启动独立 JVM 并校验结果。
+- `prism-analysis-core` 负责工作区授权、文件发现和任务编排，并提供 Java 自检入口，启动独立 JVM 并校验结果。
 - `prism-analysis-worker` 用 JDT 解析内置样例，只接受固定的自检请求。
 - `prism-analysis-cli` 通过 picocli 调用 Core，组装 `target/probe/lib/` 和 `target/probe/worker/lib/` 两组原始 JAR。自检时请保留两者的相对位置，只运行自己构建的受信产物。
 
@@ -76,6 +76,22 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 ./mvnw -B -ntp -pl prism-analysis-core '-Dtest=Execution*Test,Task*Test,ProbeProcessTest' test
 ```
 
+### 工作区文件发现
+
+步骤 04 由受信宿主在 Core 中执行。传入 1～16 个显式项目根即可使用默认约定，也可单独选择外置工作区 YAML。两种来源都要通过本次授权，YAML 只描述范围，不能授权访问仓库。当前仅用临时目录中的虚构项目验收，正式入口在打开仓库或描述前检查隔离能力。
+
+- [工作区请求](prism-analysis-core/src/main/java/io/foliumprism/workspace/configuration/WorkspaceRequest.java)按调用基准解析直接路径。每根只发现 `src/main/java` 下的生产源码和 `src/main/resources` 下的 `application.properties`、`application.yml`、`application.yaml`。不搜索子工程。外置描述按文件所在目录解析仓库根，显式空配置列表保持为空。
+- [工作区发现](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/WorkspaceDiscovery.java)通过平台句柄核对目录及文件身份。每层名称先计量、再排序，排除构建、依赖、工具和测试目录。生成源码须由宿主另行授权。默认上限为 32 层目录、100,000 个枚举项、10,000 个纳入文件及 128 MiB 净输入。
+- [发现清单](prism-analysis-core/src/main/java/io/foliumprism/workspace/discovery/DiscoveryResult.java)只保留仓库引用、相对路径、类别、观测大小和跳过原因等元数据。主动少选仓库、非 Git 和缺少可选配置均可完整成功。已选仓库消失时标出缺口，只有独立可用的部分可返回 `PARTIAL`。身份变化或越界拒绝交付。
+- 由 `TaskCoordinator.startDiscovery` 接入宿主共享资源。通过 `status` 获取枚举、纳入数量，使用 `cancel` 停止扫描。`discoveryResult` 随回执释放，独立扫描不推进分析代次，不写快照或产物。
+- 分析请求额外预检 `~/.foliumprism/outputs/<workspace_id>/<analysis_run_id>/` 或指定的全新最终目录，检查与源码、状态、暂存的隔离。预检不创建目录，后续安装时仍须复核。当前 CLI 仍只提供自检。
+
+在仓库根目录执行步骤 04 专项测试。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=WorkspaceDiscoveryTest,Discovery*Test,E01DiscoveryTest,WorkspaceRequestTest,WorkspaceYamlTest,OutputPlanTest,NativeDirectoryTest,WindowsDirectoryTest' test
+```
+
 ### Core 包结构
 
 以 [`io.foliumprism`](prism-analysis-core/src/main/java/io/foliumprism) 为根包，按功能域组织代码。异常和枚举分别放在所属功能域的 `exception` 和 `enums` 子包。
@@ -89,12 +105,14 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 | `execution` | 宿主共享额度、任务线程、定时器与 Worker 自检通信 | `ExecutionResources`、`ProbeProcess` |
 | `execution.policy` | 受信宿主的并发与关闭策略 | `ExecutionPolicy` |
 | `execution.enums` | Worker 输入类别 | `WorkerInput` |
-| `workspace.access` | 统一校验授权和读取上限，选择平台实现，持有只读副本 | `WorkspaceAccess`、`SecureFileAccess`、`FileAccessProvider`、`InputSnapshot` |
+| `workspace.configuration` | 路径和外置描述的归一化、仓库选择 | `WorkspaceRequest`、`WorkspaceDescription`、`Repository`、`WorkspaceYaml` |
+| `workspace.access` | 核对授权、输出隔离、句柄枚举和只读访问 | `DiscoveryPlan`、`WorkspaceDiscovery`、`DiscoveryWalk`、`OutputPlan`、`WorkspaceAccess`、`SecureFileAccess` |
+| `workspace.discovery` | 文件清单、覆盖缺口、统计和发现预算 | `DiscoveryInventory`、`DiscoveryResult` |
 | `workspace.platform.macos` | 用 macOS 文件描述符逐段打开路径、核对身份和权限 | `MacOsSecureFileAccess`、`DarwinHandle`、`DarwinNative`、`DarwinConstants` |
 | `workspace.platform.windows` | 校验 Windows 路径、NTFS 句柄和目录权限 | `WindowsSecureFileAccess`、`WindowsHandle`、`WindowsNative`、`WindowsNtConstants`、`WindowsPath`、`WindowsPermissions` |
-| `workspace.policy` | 识别敏感字段并限制披露 | `DisclosurePolicy` |
+| `workspace.policy` | 限定发现授权、识别敏感字段并限制披露 | `DiscoveryPolicy`、`DisclosurePolicy` |
 | `workspace.exception` | 传递工作区访问异常 | `WorkspaceException` |
-| `workspace.enums` | 标识访问拒绝原因 | `WorkspaceRejectionReason` |
+| `workspace.enums` | 标识纳入依据、跳过与拒绝原因 | `Inclusion`、`DiscoveryReason`、`WorkspaceRejectionReason` |
 
 ## 工作区访问边界
 
@@ -102,12 +120,12 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 Core 使用 JNA 和 JNA Platform 5.16.0。`DarwinNative` 和 `WindowsNative` 复用 JNA Platform 的声明，集中定义缺少的原生接口和结构体。`DarwinHandle` 和 `WindowsHandle` 负责打开、核验和关闭文件描述符或句柄。
 
-输入、临时和输出根须为已存在、互不包含、无链接的物理绝对路径。临时和输出目录须归当前用户独占。无法验证时拒绝访问。
+步骤 01 单文件读取使用的输入、临时和输出根须为已存在、互不包含、无链接的物理绝对路径。临时和输出目录须归当前用户独占。无法验证时拒绝访问。
 
 | 宿主环境 | 文件访问范围 | 当前验证状态 |
 | --- | --- | --- |
 | macOS 26 arm64 | 本地 APFS，临时和输出目录权限为 `0700` 且无扩展 ACL | 已用虚构输入验证，含[并发替换和权限测试](prism-analysis-core/src/test/java/io/foliumprism/workspace/access/MacOsWorkspaceAccessTest.java) |
-| Windows x64 / ARM64 JVM | 本地固定盘 NTFS，拒绝重解析点，临时和输出目录的 DACL 仅允许当前用户 | 已实现适配并测试[路径规则](prism-analysis-core/src/test/java/io/foliumprism/workspace/platform/windows/WindowsPathTest.java)，本机接口待 Windows 实测 |
+| Windows x64 / ARM64 JVM | 本地固定盘 NTFS，拒绝重解析点，临时和输出目录的 DACL 仅允许当前用户 | 已实现适配并测试[路径规则](prism-analysis-core/src/test/java/io/foliumprism/workspace/platform/windows/WindowsPathTest.java)，[目录记录解码](prism-analysis-core/src/test/java/io/foliumprism/workspace/platform/windows/WindowsDirectoryTest.java)使用合成输入验证，本机接口待 Windows 实测 |
 | Linux 及其他未适配环境 | 宿主文件访问返回 `UNSUPPORTED` | 尚未实现，不回退到普通路径读取 |
 
 [通用工作区测试](prism-analysis-core/src/test/java/io/foliumprism/workspace/access/WorkspaceAccessTest.java)覆盖目录授权、链接、越界、读取上限和最小披露。符号链接用例需要创建链接的权限。只读取指定的 Java 源码、目标配置和受支持的构建描述。Java 文件上限为 2 MiB，其他输入为 256 KiB。只读副本保留在任务内存中，不落盘，不写入源码、临时或输出目录。日志和 JSON 不返回输入内容。
