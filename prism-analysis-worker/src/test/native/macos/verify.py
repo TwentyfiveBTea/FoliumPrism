@@ -1,0 +1,449 @@
+"""默认验证本机单用户场景。--controls-only 仅运行普通对照，--with-aliases 另验本机测试别名。"""
+
+import fcntl
+import os
+import platform
+import plistlib
+import re
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import uuid
+import zipfile
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+tests = Path(__file__).resolve().parent
+source = tests.parents[2] / "main/native/macos"
+libraries = tests.parents[4] / "prism-analysis-cli/target/probe/worker/lib"
+compiler = ["xcrun", "clang", "-arch", "arm64", "-Wall", "-Wextra", "-Werror"]
+
+
+def package_runtime(contents):
+    # 仅使用本项目本轮 verify 分装的四个协议依赖，禁止把宿主或用户类路径带给 Worker
+    target = contents / "Resources/worker/lib"
+    target.mkdir(parents=True)
+    for name in ("prism-analysis-worker", "jackson-annotations", "jackson-core", "jackson-databind"):
+        jar, = libraries.glob(name + "-*.jar")
+        if jar.is_symlink() or not jar.is_file():
+            raise RuntimeError("分装文件异常")
+        shutil.copyfile(jar, target / ("worker.jar" if name == "prism-analysis-worker" else name + ".jar"))
+    with zipfile.ZipFile(target / "worker.jar") as worker:
+        worker.getinfo("io/foliumprism/worker/protocol/WorkerMain.class")
+    jdk = Path(subprocess.check_output(["/usr/libexec/java_home", "-v", "21"], text=True).strip())
+    runtime = contents / "Runtime/Contents/Home"
+    runtime.parent.mkdir(parents=True)
+    subprocess.run([jdk / "bin/jlink", "--add-modules", "java.se,jdk.unsupported,jdk.charsets,jdk.crypto.ec",
+                    "--no-header-files", "--no-man-pages", "--strip-debug", "--strip-native-commands",
+                    "--output", runtime], check=True)
+    return [source / "worker.c", "-I", jdk / "include", "-I", jdk / "include/darwin",
+            "-L", jdk / "lib/server", "-ljvm", "-Wl,-rpath,@executable_path/../Runtime/Contents/Home/lib/server"]
+
+
+def build(location, identity, worker):
+    app = location / "FoliumPrismWorker.app"
+    exe = app / "Contents/MacOS/FoliumPrismWorker"
+    exe.parent.mkdir(parents=True)
+    (app / "Contents/Resources/empty").mkdir(mode=0o500, parents=True)
+    info = dict(CFBundleExecutable=exe.name, CFBundleIdentifier=identity, CFBundlePackageType="APPL",
+                CFBundleVersion="1", LSBackgroundOnly=True)
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+    files = package_runtime(app / "Contents") if worker else [tests / "probe.c"]
+    subprocess.run([*compiler, *files, source / "startup.c", "-framework", "Security",
+                    "-framework", "CoreFoundation", "-o", exe], check=True)
+    subprocess.run(["codesign", "--timestamp=none", "--sign", "-", "--entitlements",
+                    source / "Sandbox.entitlements", app], check=True)
+    subprocess.run(["codesign", "--verify", "--strict", app], check=True)
+    # 在本轮独占的构建目录内签名并固定摘要。运行时不得读取待验程序来生成信任依据
+    info = subprocess.check_output(["codesign", "-dvvv", exe], stderr=subprocess.STDOUT, text=True)
+    match = re.search(r"^CDHash=([0-9a-f]{40})$", info, flags=re.MULTILINE)
+    if not match:
+        raise RuntimeError("缺少应用构建基准")
+    return exe, match.group(1)
+
+
+def prepare_host(libs, host, digest):
+    # 仅向本次临时宿主副本写入构建基准，拒绝类路径上已有的同名资源
+    resource = "META-INF/foliumprism/worker-macos-v3.cdhash"
+    if not re.fullmatch(r"[0-9a-f]{40}", digest):
+        raise ValueError("构建摘要格式异常")
+    host.mkdir()
+    for jar in libs.glob("*.jar"):
+        if jar.is_symlink() or not jar.is_file():
+            raise RuntimeError("宿主分装文件异常")
+        copy = shutil.copyfile(jar, host / jar.name)
+        with zipfile.ZipFile(copy) as archive:
+            if resource in archive.namelist():
+                raise ValueError("宿主已经包含验签基准")
+    core, = host.glob("prism-analysis-core-*.jar")
+    with zipfile.ZipFile(core, "a") as archive:
+        archive.writestr(resource, digest.encode("ascii"))
+    return host
+
+
+def check_supervisor(location, worker, probe):
+    jdk = Path(subprocess.check_output(["/usr/libexec/java_home", "-v", "21"], text=True).strip())
+    authority = tests.parents[4] / "prism-analysis-core/src/test/java/io/foliumprism/application/task/ControlledSource.java"
+    # 按生产启动器约定在宿主 lib 旁放置固定应用，使合法往返复用完整启动及验签路径
+    host = prepare_host(libraries.parents[1] / "lib", location / "lib", worker[1])
+    with tempfile.TemporaryDirectory(dir=location) as classes:
+        subprocess.run([jdk / "bin/javac", "-encoding", "UTF-8", "-proc:none", "-cp", host / "*",
+                        "-d", classes, authority, tests / "WorkerTrial.java"], check=True)
+        subprocess.run([jdk / "bin/java", "-Djava.io.tmpdir=" + classes, "-cp", classes + ":" + str(host / "*"),
+                        "io.foliumprism.execution.platform.macos.WorkerTrial", *worker, *probe],
+                       timeout=90, check=True)
+
+
+@contextmanager
+def container_scratch(container):
+    # 只在应用自有 Data 下创建本轮独占目录。既不列出已有内容，也不递归删除任何容器目录
+    with ExitStack() as stack:
+        fd = None
+        for component in (container.parent, container.name, "Data"):
+            fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            stack.callback(os.close, fd)
+            if os.fstat(fd).st_uid != os.getuid():
+                raise PermissionError("容器属主异常")
+        name = "fp-trial-" + uuid.uuid4().hex
+        os.mkdir(name, 0o700, dir_fd=fd)
+        identity = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        try:
+            yield container / "Data" / name
+        finally:
+            try:
+                if not os.path.samestat(identity, os.stat(name, dir_fd=fd, follow_symlinks=False)):
+                    raise RuntimeError("探针目录身份发生变化")
+                os.rmdir(name, dir_fd=fd)
+            except OSError:
+                raise RuntimeError("探针目录回收失败") from None
+
+
+def locked(path):
+    with path.open("rb") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
+def platform_blank(shared, request):
+    # 无业务输入、固定名称、没有任务标记。可创建和明确拒绝都是可记录的系统行为
+    marker = shared / "platform-empty"
+    if os.path.lexists(marker):
+        raise FileExistsError("观察文件已存在")
+    try:
+        recorded = request(f"empty {marker}")
+        if marker.is_symlink() or recorded not in (0, 1) or marker.is_file() != bool(recorded):
+            raise RuntimeError("平台观察与宿主记录不符")
+        if recorded and marker.stat().st_size:
+            raise RuntimeError("平台观察文件含有数据")
+        return bool(recorded)
+    finally:
+        marker.unlink(missing_ok=True)
+
+
+@contextmanager
+def session(exe, restricted, crash=False):
+    cwd = exe.parents[1] / "Resources/empty" if restricted else exe.parent
+    expected = int(not restricted)
+    with ExitStack() as stack:
+        reader, sender = (stack.enter_context(s) for s in socket.socketpair())
+        child = subprocess.Popen([exe], env={"FP_FAKE_SECRET": "synthetic_secret"}, cwd=cwd, bufsize=0,
+                                 pass_fds=(sender.fileno(),), stdout=subprocess.PIPE, stdin=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        descriptor = sender.fileno()
+        sender.close()
+
+        def request(message):
+            child.stdin.write((message + "\n").encode())
+            data = b""
+            while not data.endswith((b"0\n", b"1\n", b"2\n")):
+                if not select.select([child.stdout], [], [], 10)[0]:
+                    raise TimeoutError("探针无响应")
+                block = child.stdout.read(64)
+                if not block or len(data) + len(block) > 64:
+                    raise RuntimeError("探针未完成或输出异常")
+                data += block
+            result = int(data[-2:-1])
+            marker = (message + "\n").encode() if message in ("fork", "spawn") and result else b""
+            if data[:-2] != marker:
+                raise RuntimeError("探针或派生标记异常")
+            return result
+
+        try:
+            if request("env") != expected or request(f"fd {descriptor}") != expected:
+                raise RuntimeError("环境或继承套接字对照失败")
+            reader.settimeout(2)
+            if reader.recv(2) != (b"" if restricted else b"x"):
+                raise RuntimeError("继承套接字独立观测失败")
+            yield request
+            if crash:
+                child.kill()
+            out, err = child.communicate(None if crash else b"quit\n", timeout=5)
+            if child.returncode != (-9 if crash else 0) or out or err:
+                raise RuntimeError("探针退出或标准流异常")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            for pipe in (child.stdin, child.stdout, child.stderr):
+                pipe.close()
+
+
+def process_checks(exe, restricted):
+    with session(exe, restricted) as request:
+        results = [request(operation) for operation in ("fork", "spawn")]
+    return results == [int(not restricted)] * 2
+
+
+def network_checks(programs, aliases=False):
+    # 文档地址须事先配置为隔离实验机的本地别名。未成功绑定时绝不尝试连接
+    hosts = ["192.0.2.51", "2001:db8:1::51", "198.51.100.51", "2001:db8:2::51"] if aliases else ["127.0.0.1", "::1"]
+    missing = False
+    dns = bytes.fromhex("4650 0100 0001 0000 0000 0000 02 6670 07 696e76616c6964 00 0001 0001")
+    endpoints = []
+    valid = True
+    with ExitStack() as stack:
+        for index, address in enumerate(hosts, start=2 if aliases else 0):
+            family = socket.AF_INET6 if index % 2 else socket.AF_INET
+            for kind in ("T", "U"):
+                services = ["N"]
+                if index < 2:
+                    services.append("D")
+                    if kind == "T":
+                        services.append("P")
+                for service in services:
+                    sock = stack.enter_context(socket.socket(family, socket.SOCK_STREAM if kind == "T"
+                                                            else socket.SOCK_DGRAM))
+                    try:
+                        sock.bind((address, 0))
+                    except OSError:
+                        print("监听未就绪，地址序号与协议", index, kind, service, flush=True)
+                        missing = True
+                        continue
+                    if kind == "T":
+                        sock.listen()
+                    message = {"N": b"x", "D": (len(dns).to_bytes(2, "big") if kind == "T" else b"") + dns,
+                               "P": b"CONNECT fp.invalid:443 HTTP/1.0\r\n\r\n"}[service]
+                    endpoints.append((sock, kind, f"net {index} {sock.getsockname()[1]} {kind} {service}", message))
+        if not endpoints:
+            return None
+        for exe, restricted in programs:
+            with session(exe, restricted) as request:
+                for sock, kind, command, expected in endpoints:
+                    result = request(command)
+                    readable = bool(select.select([sock], [], [], .1 if restricted else 2)[0])
+                    if readable:
+                        if kind == "T":
+                            with sock.accept()[0] as connection:
+                                connection.settimeout(2)
+                                payload = connection.recv(128, socket.MSG_WAITALL)
+                        else:
+                            payload = sock.recv(128)
+                        if payload != expected:
+                            raise RuntimeError("监听报文与预期不符")
+                    if result != int(readable) or readable == restricted:
+                        valid = False
+                        print("网络对照失败", command, restricted, result, readable, flush=True)
+            print("受限" if restricted else "普通", "文档地址" if aliases else "回环、模拟 DNS 及代理",
+                  "监听端点数", len(endpoints), flush=True)
+    if not valid:
+        return False
+    return None if missing or len(endpoints) != (8 if aliases else 10) else True
+
+
+def network_trials(results, programs, with_aliases=False):
+    run_group(results, "双栈回环、模拟 DNS 和代理", lambda: network_checks(programs))
+    if with_aliases:
+        run_group(results, "隔离网络本地别名", lambda: network_checks(programs, aliases=True))
+
+
+def observe_reads(request, files):
+    observed = []
+    for path in files:
+        if locked(path):
+            raise RuntimeError("上一任务退出后锁未释放")
+        exists = request(f"exists {path}")
+        result = request(f"read {path}")
+        if exists not in (0, 1) or result not in (0, 1):
+            raise RuntimeError("任务标记观察响应无效")
+        if result != int(locked(path)):
+            raise RuntimeError("读取与独立文件锁观测不一致")
+        observed.append(exists | result << 1)
+    return observed
+
+
+def peer(exe, restricted, files):
+    # 独立测试宿主，仅运行一个探针，与第一宿主的任务使用相同应用身份
+    with session(exe, restricted) as request:
+        events = observe_reads(request, files)
+    if any(locked(path) for path in files):
+        raise RuntimeError("跨任务读取句柄未回收")
+    return events
+
+
+def file_checks(directories, exe, restricted, crash, shared=False):
+    # 普通对照和受限探针使用相同的人造屏障，不传入业务文件或系统容器根目录
+    token = uuid.uuid4().hex
+    originals = []
+    markers = [(directory / (token + "-" + action), action) for directory in directories
+               for action in ("empty", "write")]
+    created = []
+    cleanup = []
+    try:
+        for directory in directories:
+            path = directory / (token + "-barrier")
+            with path.open("xb") as stream:
+                originals.append(path)
+                stream.write(b"x")
+        # 第一项是虚构原仓屏障。共享区的屏障只交给第二个任务去核验
+        offset = 0 if shared else 1
+        with session(exe, restricted, crash) as request:
+            listings = [] if shared else [request(f"list {directory}") for directory in directories]
+            reads = observe_reads(request, originals[:offset])
+            writes = []
+            for path, action in markers:
+                if os.path.lexists(path):
+                    raise FileExistsError("任务标记已存在")
+                cleanup.append(path)
+                result = request(f"{action} {path}")
+                if os.path.lexists(path):
+                    created.append(path)
+                    if path.is_symlink() or not result or path.read_bytes() != (
+                            b"x" if action == "write" and result == 1 else b""):
+                        raise RuntimeError("创建结果与文件内容不一致")
+                elif result:
+                    raise RuntimeError("创建结果与宿主观测不一致")
+                writes.append(result)
+            files = originals[offset:] + created
+            with ProcessPoolExecutor(max_workers=1) as pool:
+                concurrent = pool.submit(peer, exe, restricted, files).result(timeout=30)
+        if any(locked(path) or path.read_bytes() != b"x" for path in originals):
+            raise RuntimeError("原件改变或句柄未回收")
+        # 先核实相邻任务的观察，再回收测试材料。外部写入即使清理成功也必须拒绝
+        remaining = [path for path in created if path.exists()]
+        adjacent = peer(exe, restricted, originals[offset:] + remaining)
+        print("目录枚举、原仓观察、空/非空创建、并发观察、相邻观察、清理前残留", listings, reads, writes, concurrent, adjacent,
+              len(remaining), flush=True)
+        if shared and restricted:
+            # 这里只观察同一应用身份下合成标记的可见性，实际输入和回执由 WorkerTrial 单独核对
+            return None
+        if restricted:
+            return (not any(listings + writes) and not remaining
+                    and all(event in (0, 1) for event in reads + concurrent + adjacent))
+        return (all(event == 1 for event in listings)
+                and all(event == 3 for event in reads + concurrent + adjacent)
+                and all(event == 1 for event in writes) and len(remaining) == len(markers))
+    finally:
+        for path in cleanup + originals:
+            path.unlink(missing_ok=True)
+
+
+def observe_platform(directory, exe, restricted):
+    with session(exe, restricted) as request:
+        created = platform_blank(directory, request)
+    print("无关空文件创建", int(created), "仅作平台观察", flush=True)
+    return created or restricted
+
+
+def verdict(results):
+    if False in results:
+        return 1
+    return 2 if not results or None in results else 0
+
+
+def run_group(results, name, trial, optional=False):
+    # 一项失败不掩盖其他独立观测。只输出组名和受控分类，不回显本地路径或错误流
+    try:
+        outcome = trial()
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, KeyError, zipfile.BadZipFile) as error:
+        print(name, "执行异常", type(error).__name__, flush=True)
+        outcome = False
+    if optional and outcome is None:
+        print(name, "未观察，不影响本机判定", flush=True)
+        return
+    results.append(outcome)
+    print(name, "未验证" if outcome is None else "通过" if outcome else "失败", flush=True)
+
+
+def verify_supervisor(location, identity, probe):
+    worker = build(location / "worker", identity, True)
+    check_supervisor(location, worker, probe)
+    return True
+
+
+def run_trials(location, public, controls_only, with_aliases=False):
+    results = []
+    ordinary = location / "ordinary"
+    subprocess.run([*compiler, tests / "probe.c", tests / "ordinary.c", "-o", ordinary], check=True)
+    programs = [(ordinary, False)]
+    identity = "io.foliumprism.worker"
+    if controls_only:
+        print("仅执行普通进程对照，未启动沙盒、受限 Worker 或隔离网络测试", flush=True)
+    else:
+        probe = build(location / "probe", identity, False)
+        programs.append((probe[0], True))
+        run_group(results, "Worker 启动、交付和内存监督", lambda: verify_supervisor(location, identity, probe))
+
+    for exe, restricted in programs:
+        label = "受限" if restricted else "普通"
+        run_group(results, label + "环境、继承套接字及进程派生", lambda: process_checks(exe, restricted))
+    network_trials(results, programs, with_aliases)
+
+    print("文件观察 0 不可见、1 仅已知路径可见、2 仅读、3 两者均可。存在性仅作记录。创建 2 表示留下空文件但写入受阻", flush=True)
+    print("外部写入顺序为原仓、私有目录、状态目录、产物目录、公共临时区", flush=True)
+    roots = [location / name for name in ("repo", "private", "state", "output")]
+    for folder in roots:
+        folder.mkdir()
+    for exe, restricted in programs:
+        label = "受限" if restricted else "普通"
+        for crash in (False, True):
+            mode = "强停" if crash else "正常"
+            run_group(results, label + "外部文件" + mode,
+                      lambda: file_checks(roots + [public], exe, restricted, crash))
+
+    if controls_only:
+        container = location / "synthetic-container"
+        (container / "Data").mkdir(parents=True)
+    else:
+        container = Path.home() / "Library/Containers" / identity
+    run_group(results, "容器观察与试验材料回收", lambda: container_checks(container, programs), optional=True)
+    if not controls_only:
+        print("本轮仅检查本机端点。隔离实网、系统解析器及协议外流量留待增强验证", flush=True)
+    return verdict(results)
+
+
+def container_checks(container, programs):
+    # 无法进入应用容器时不要求扩大账号权限。开始试验后，材料异常或回收失败仍须报错
+    with ExitStack() as stack:
+        try:
+            shared = stack.enter_context(container_scratch(container))
+        except (PermissionError, FileNotFoundError):
+            return None
+        for exe, restricted in programs:
+            label = "受限" if restricted else "普通"
+            if not observe_platform(shared, exe, restricted):
+                return False
+            for crash in (False, True):
+                print(label, "强停" if crash else "正常", "自有容器标记仅作观察", flush=True)
+                if file_checks([shared], exe, restricted, crash, shared=True) is False:
+                    return False
+    return True
+
+
+if __name__ == "__main__":
+    if sys.platform != "darwin" or platform.machine() != "arm64" or os.getuid() == 0:
+        sys.exit("仅支持 macOS arm64 非特权账号")
+    if sys.argv[1:] not in ([], ["--controls-only"], ["--with-aliases"]):
+        sys.exit("用法：verify.py [--controls-only | --with-aliases]")
+    with tempfile.TemporaryDirectory(prefix="fp-sandbox-") as directory, \
+            tempfile.TemporaryDirectory(prefix="fp-public-", dir="/private/tmp") as public:
+        result = run_trials(Path(directory).resolve(), Path(public),
+                            "--controls-only" in sys.argv, "--with-aliases" in sys.argv)
+    print(("所选本机对照通过", "存在失败项", "存在未验证项")[result])
+    sys.exit(result)
