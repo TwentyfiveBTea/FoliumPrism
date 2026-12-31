@@ -30,6 +30,6 @@ public final class MacOsSecureFileAccess implements SecureFileAccess {
 
     @Override
     public ByteBuffer read(ReadRequest request) throws WorkspaceException {
-        return DarwinHandle.read(request.root, request.expected, request.relative, request.limit);
+        return DarwinHandle.read(request);
     }
 }

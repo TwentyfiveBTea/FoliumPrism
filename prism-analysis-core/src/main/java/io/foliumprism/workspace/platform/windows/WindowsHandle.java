@@ -43,7 +43,8 @@ final class WindowsHandle implements AutoCloseable {
 
     private record FileId(int volume, long index, long created) implements Identity {}
 
-    private record Status(FileId id, int attributes, int links, long size, long modified) {
+    private record Status(FileId id, int attributes, int links, long size, long modified)
+            implements SecureFileAccess.FileVersion {
 
         private static long combine(int high, int low) {
             return ((long) high << 32) | Integer.toUnsignedLong(low);
@@ -178,7 +179,7 @@ final class WindowsHandle implements AutoCloseable {
     }
 
     Entry entry() {
-        return new Entry(identity(), isDirectory(), isDirectory() ? 0 : initial.size);
+        return new Entry(identity(), isDirectory(), isDirectory() ? 0 : initial.size, isDirectory() ? null : initial);
     }
 
     ByteBuffer read(int limit) throws WorkspaceException {

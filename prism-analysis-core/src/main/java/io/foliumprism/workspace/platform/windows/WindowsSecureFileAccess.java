@@ -61,7 +61,10 @@ public final class WindowsSecureFileAccess implements SecureFileAccess {
 
     @Override
     public ByteBuffer read(ReadRequest request) throws WorkspaceException {
-        return access(request.root, request.expected, request.relative, false, child -> child.read(request.limit));
+        return access(request.root, request.expected, request.relative, false, child -> {
+            request.verify(child.entry());
+            return child.read(request.limit);
+        });
     }
 
     private <T> T access(Path root, Identity expected, Path relative, boolean optional, WindowsHandle.Operation<T> operation)

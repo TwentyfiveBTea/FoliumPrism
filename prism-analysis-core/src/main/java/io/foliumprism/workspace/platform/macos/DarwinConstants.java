@@ -94,6 +94,14 @@ final class DarwinConstants {
     static final int MNT_LOCAL = 0x00001000;
 
     /**
+     * 文件属主执行位，供比较 Git 已提交文件模式与工作树权限
+     *
+     * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/_types/_s_ifmt.h">
+     *     Apple sys/_types/_s_ifmt.h — S_IXUSR</a>
+     */
+    static final int S_IXUSR = 0000100;
+
+    /**
      * 从 {@code st_mode} 提取文件类型位，排除权限位的影响
      *
      * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/_types/_s_ifmt.h">

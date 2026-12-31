@@ -44,7 +44,17 @@ final class DarwinHandle implements AutoCloseable {
      * 只比较身份、权限和版本，排除读取会改变的访问时间
      */
     private record Status(MacIdentity identity, int mode, int links, int owner, long size,
-                          long modifiedSeconds, long modifiedNanos, long changedSeconds, long changedNanos) {
+                          long modifiedSeconds, long modifiedNanos, long changedSeconds, long changedNanos)
+            implements SecureFileAccess.FileVersion {
+
+        @Override
+        public Boolean executable() {
+            return (mode & S_IXUSR) != 0;
+        }
+
+        Entry entry() {
+            return new Entry(identity, directory(), directory() ? 0 : size, directory() ? null : this);
+        }
 
         static Status from(Stat stat) {
             MacIdentity identity = new MacIdentity(stat.device, stat.inode, stat.birthSeconds, stat.birthNanos);
@@ -86,8 +96,8 @@ final class DarwinHandle implements AutoCloseable {
     }
 
     static Entry lookup(Lookup request) throws WorkspaceException {
-        return access(request.root, request.expected, request.relative, true, (source, child, status) ->
-                new Entry(status.identity, status.directory(), status.directory() ? 0 : status.size));
+        return access(request.root, request.expected, request.relative, true,
+                (source, child, status) -> status.entry());
     }
 
     static void list(Lookup request, Identity directory, Visitor visitor) throws WorkspaceException {
@@ -138,12 +148,13 @@ final class DarwinHandle implements AutoCloseable {
         }
     }
 
-    static ByteBuffer read(Path root, Identity expected, Path relative, int limit) throws WorkspaceException {
-        return access(root, expected, relative, false, (source, child, status) -> {
+    static ByteBuffer read(SecureFileAccess.ReadRequest request) throws WorkspaceException {
+        return access(request.root, request.expected, request.relative, false, (source, child, status) -> {
+            request.verify(status.entry());
             if (status.directory()) {
                 throw new WorkspaceException(NOT_REGULAR);
             }
-            return SecureFileAccess.copy(status.size, limit,
+            return SecureFileAccess.copy(status.size, request.limit,
                     bytes -> child.lib.pread(child.fd, bytes, bytes.length, 0));
         });
     }

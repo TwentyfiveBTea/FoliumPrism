@@ -24,7 +24,20 @@ public interface SecureFileAccess {
     /**
      * 经过访问检查的目录或单链接普通文件。目录大小记为零，文件大小以字节为单位
      */
-    record Entry(Identity identity, boolean directory, long size) {}
+    record Entry(Identity identity, boolean directory, long size, FileVersion version) {}
+
+    /**
+     * 平台句柄观测的文件状态，包含修改时间，排除本次读取可能改变的访问时间
+     */
+    interface FileVersion {
+
+        /**
+         * 仅在平台有属主执行位时给出其值
+         */
+        default Boolean executable() {
+            return null;
+        }
+    }
 
     /**
      * 由工作区访问包提供的授权根、根身份及非空相对路径
@@ -106,12 +119,27 @@ public interface SecureFileAccess {
         public final Identity expected;
         public final Path relative;
         public final int limit;
+        private final Entry observed;
 
         ReadRequest(Path root, Identity expected, Path relative, int limit) {
+            this(root, expected, relative, limit, null);
+        }
+
+        ReadRequest(Path root, Identity expected, Path relative, int limit, Entry observed) {
+            this.observed = observed;
             this.root = root;
             this.expected = expected;
             this.relative = relative;
             this.limit = limit;
+        }
+
+        /**
+         * 只能对通过发现核验的那份文件执行拷贝，禁止在两次路径检查之间读到替身
+         */
+        public void verify(Entry actual) throws WorkspaceException {
+            if (observed != null && !observed.equals(actual)) {
+                throw new WorkspaceException(CHANGED);
+            }
         }
     }
 
