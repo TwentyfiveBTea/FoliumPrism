@@ -11,6 +11,14 @@ import java.util.List;
  */
 public final class MacOsSecureFileAccess implements SecureFileAccess {
 
+    /**
+     * 清单和分析共用已适配的系统系列。打开目录时仍须通过原生句柄核验架构和本地 APFS
+     */
+    public static boolean supportsMac(String os, String arch, String version) {
+        return "Mac OS X".equals(os) && "aarch64".equals(arch) && version != null
+                && version.matches("26\\.[0-9]+(?:\\.[0-9]+)?");
+    }
+
     @Override
     public List<Identity> inspect(DirectoryRequest request) throws WorkspaceException {
         return DarwinHandle.inspect(request);

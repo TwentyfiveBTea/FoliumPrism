@@ -28,6 +28,8 @@ class FileAccessProviderTest {
         }
         assertUnsupported("Mac OS X", "x86_64", "26.3");
         assertUnsupported("Mac OS X", "aarch64", "15.5");
+        assertUnsupported("Mac OS X", "aarch64", "26.");
+        assertUnsupported("Mac OS X", "aarch64", "26.invalid");
         assertUnsupported("Windows 11", "x86", "10.0");
     }
 
