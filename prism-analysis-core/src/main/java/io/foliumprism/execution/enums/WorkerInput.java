@@ -1,8 +1,9 @@
 package io.foliumprism.execution.enums;
 
+import io.foliumprism.execution.isolation.WorkerIsolation;
+
 /**
- * 受信宿主对工作进程输入的许可清单。现有发行物只有自检 JVM，
- * 尚无通过平台验收的隔离启动器，不能把仓库内容交给它
+ * 工作进程的输入类型。仅内置样例可交给普通自检 JVM
  */
 public enum WorkerInput {
 
@@ -17,11 +18,11 @@ public enum WorkerInput {
     REPOSITORY;
 
     /**
-     * 当前构建仅支持固定的内置样例，未获准的输入默认拒绝
+     * 仅表示当前发行物的能力声明。实际读取还需逐次核验授权与隔离策略
      *
-     * @return 当前构建是否允许工作进程处理此类输入
+     * @return 当前构建是否具备该输入类型的候选执行入口
      */
     public boolean isSupported() {
-        return this == BUILT_IN_SAMPLE;
+        return this == BUILT_IN_SAMPLE || WorkerIsolation.installed().hasCandidate();
     }
 }

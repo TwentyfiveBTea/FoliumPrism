@@ -45,7 +45,9 @@ final class TaskRun {
     final TaskSource.Attempt attempt;
     final TaskBudget budget;
     final boolean inventoryOnly;
-    final long createdNanos = System.nanoTime();
+    TaskCoordinator.InputIntent inputIntent;
+    boolean dispatching;
+    final long createdNanos;
     final Map<UUID, Long> moduleNanos = new HashMap<>();
     final List<UUID> accepted = new ArrayList<>();
     private final Instant createdAt = Instant.now();
@@ -54,7 +56,7 @@ final class TaskRun {
 
     TaskState state = ACCEPTED;
     private TaskStage stage = TaskStage.PREFLIGHT;
-    private long stageStarted = createdNanos;
+    private long stageStarted;
     private final Map<TaskStage, Long> stageNanos = new EnumMap<>(TaskStage.class);
     TaskCode stop;
     ExecutionResources.Lease lease;
@@ -68,7 +70,7 @@ final class TaskRun {
     DiscoveryResult inventory;
     InputManifest manifest;
     private long inputBytes;
-    private long logBytes;
+    long logBytes;
     private int failed;
     private int skipped;
     private boolean truncated;
@@ -79,7 +81,9 @@ final class TaskRun {
     private UUID resultId;
 
     TaskRun(AnalysisRequest request, UUID parent, TaskSource.Revision revision, Version base, boolean inventoryOnly,
-            boolean showReference) {
+            boolean showReference, long createdNanos) {
+        this.createdNanos = createdNanos;
+        this.stageStarted = createdNanos;
         this.request = request;
         this.parent = parent;
         this.revision = revision;
@@ -258,7 +262,7 @@ final class TaskRun {
     }
 
     boolean retryable() {
-        return !inventoryOnly && (state == PARTIAL || reason != null && reason.retryable());
+        return (!inventoryOnly || inputIntent != null) && (state == PARTIAL || reason != null && reason.retryable());
     }
 
     TaskReceipt receipt() {

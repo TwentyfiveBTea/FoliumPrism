@@ -1,6 +1,8 @@
 package io.foliumprism.workspace.access;
 
 import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.isolation.WorkerIsolation;
 import io.foliumprism.workspace.access.WorkspaceAccess.Root;
 import io.foliumprism.workspace.configuration.Repository;
 import io.foliumprism.workspace.configuration.WorkspaceDescription;
@@ -15,6 +17,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -39,6 +42,7 @@ public final class WorkspaceDiscovery {
     private final OutputPlan output;
     private final Set<Path> gitRoots;
     private final Descriptor descriptor;
+    private final WorkerIsolation.Session session;
 
     record Survey(DiscoveryResult result, Map<DiscoveryResult.File, SecureFileAccess.Entry> entries,
                   Set<DiscoveryResult.Project> incomplete) {
@@ -78,7 +82,7 @@ public final class WorkspaceDiscovery {
 
     private WorkspaceDiscovery(SecureFileAccess files, List<Source> sources, TaskBudget budget,
                                WorkspaceDescription description, OutputPlan output, Set<Path> gitRoots,
-                               Descriptor descriptor) {
+                               Descriptor descriptor, WorkerIsolation.Session session) {
         this.files = files;
         this.sources = List.copyOf(sources);
         this.budget = budget;
@@ -86,22 +90,47 @@ public final class WorkspaceDiscovery {
         this.output = output;
         this.gitRoots = gitRoots;
         this.descriptor = descriptor;
+        this.session = session;
     }
 
     /**
      * 缺少对应隔离能力时，连外置描述和目标目录的存在性也不探测
      */
     static WorkspaceDiscovery preflight(WorkspaceRequest request, DiscoveryPolicy policy, TaskBudget budget,
-                                        OutputPlan output, Runnable check) throws WorkspaceException {
+                                        OutputPlan output, ExecutionResources resources, WorkerIsolation isolation,
+                                        Runnable check, FileAccessProvider provider) throws WorkspaceException {
+        if (policy.inventoryOnly()) {
+            throw new WorkspaceException(DENIED);
+        }
+        validateIntent(request, policy, budget);
+        GuardedFileAccess files = WorkspaceAccess.requireIsolation(isolation, resources, budget, check, provider);
+        return prepare(request, policy, budget, output, files, files.session()::check, files.session());
+    }
+
+    /**
+     * 独立清单只依赖本次授权和宿主能力，不能携带分析输出、Git 授权或隔离会话
+     */
+    static WorkspaceDiscovery inventory(WorkspaceRequest request, DiscoveryPolicy policy, TaskBudget budget,
+                                        ExecutionResources resources, InventoryAdmission admission, Runnable check)
+            throws WorkspaceException {
+        validateIntent(request, policy, budget);
+        GuardedFileAccess files = admission.open(resources, check, request.workspace());
+        return prepare(request, policy.forInventory(), budget, null, files, files.check(), null);
+    }
+
+    private static void validateIntent(WorkspaceRequest request, DiscoveryPolicy policy, TaskBudget budget)
+            throws WorkspaceException {
+        if (request.workspace() != null && !budget.fits(REPOSITORIES, 0, policy.roots().size())) {
+            throw new WorkspaceException(LIMIT_EXCEEDED);
+        }
         if (policy.roots().isEmpty()
+                || policy.roots().stream().anyMatch(root -> !root.isAbsolute() || !root.equals(root.normalize()))
                 || request.workspace() != null && !request.workspace().equals(policy.descriptor())) {
             throw new WorkspaceException(DENIED);
         }
         if (request.workspace() == null) {
             checkSelection(request.resolve(null), policy, budget);
         }
-        WorkspaceAccess.requireIsolation();
-        return prepare(request, policy, budget, output, FileAccessProvider.current(), check);
     }
 
     /**
@@ -114,11 +143,18 @@ public final class WorkspaceDiscovery {
 
     static WorkspaceDiscovery prepare(WorkspaceRequest request, DiscoveryPolicy policy, TaskBudget budget,
                                       OutputPlan output, SecureFileAccess files, Runnable check) throws WorkspaceException {
+        return prepare(request, policy, budget, output, files, check, null);
+    }
+
+    private static WorkspaceDiscovery prepare(WorkspaceRequest request, DiscoveryPolicy policy, TaskBudget budget,
+                                               OutputPlan output, SecureFileAccess files, Runnable check,
+                                               WorkerIsolation.Session session) throws WorkspaceException {
         check.run();
         Path descriptor = request.workspace();
         Root parent = null;
         ByteBuffer yaml = null;
         Descriptor observed = null;
+        Map<Path, List<SecureFileAccess.Identity>> grantedRoots = new HashMap<>();
         if (descriptor != null) {
             if (!descriptor.equals(policy.descriptor())) {
                 throw new WorkspaceException(DENIED);
@@ -128,6 +164,16 @@ public final class WorkspaceDiscovery {
                 throw new WorkspaceException(OVERLAPPING_ROOTS);
             }
             parent = WorkspaceAccess.root(files, descriptor.getParent(), false);
+            // 仅核对宿主明确授权的根身份，不能等解析完描述才发现它在项目内。此处不枚举目录
+            for (Path path : policy.roots()) {
+                check.run();
+                Root granted = inspect(files, path);
+                grantedRoots.put(path, granted == null ? List.of() : granted.chain());
+                if (granted != null && parent.chain().contains(granted.chain().getLast())) {
+                    throw new WorkspaceException(OVERLAPPING_ROOTS);
+                }
+            }
+            parent.revalidate(files);
             SecureFileAccess.Lookup lookup = new SecureFileAccess.Lookup(parent.request().path,
                     parent.chain().getLast(), descriptor.getFileName());
             check.run();
@@ -150,6 +196,9 @@ public final class WorkspaceDiscovery {
         for (Repository repository : description.repositories()) {
             check.run();
             Root root = inspect(files, repository.root());
+            if (descriptor != null && !grantedRoots.get(repository.root()).equals(root == null ? List.of() : root.chain())) {
+                throw new WorkspaceException(CHANGED);
+            }
             if (root == null) {
                 selected.add(new Source(repository, null, List.of()));
                 continue;
@@ -173,7 +222,7 @@ public final class WorkspaceDiscovery {
                     .map(item -> item.repository().root()).toList());
             output.preflight(files, roots);
         }
-        return new WorkspaceDiscovery(files, selected, budget, description, output, policy.gitMetadataRoots(), observed);
+        return new WorkspaceDiscovery(files, selected, budget, description, output, policy.gitMetadataRoots(), observed, session);
     }
 
     /**
@@ -275,8 +324,21 @@ public final class WorkspaceDiscovery {
         // 授权与绑定仍逐项对应原始请求，登记后的枚举与预算分配顺序只由稳定仓库键决定
         registered.sort(Comparator.comparing(source -> source.repository().repoKey()));
         WorkspaceDiscovery workspace = new WorkspaceDiscovery(files, registered, budget, binding.description(),
-                output, gitRoots, descriptor);
+                output, gitRoots, descriptor, session);
         return new InputPlan(workspace, registry, binding, files, budget);
+    }
+
+    WorkerIsolation.Session session() {
+        return session;
+    }
+
+    /**
+     * 在返回结果前再次核实原始授权和平台版本
+     */
+    public void checkAdmission() {
+        if (files instanceof GuardedFileAccess guarded) {
+            guarded.check().run();
+        }
     }
 
     List<Source> sources() {
@@ -297,7 +359,15 @@ public final class WorkspaceDiscovery {
      * 受信宿主在获得扫描许可后执行。发现缺口不会推进分析结果或建立快照
      */
     public DiscoveryResult discover(DiscoveryInventory.Progress progress) throws WorkspaceException {
-        return survey(progress).result();
+        if (session != null) {
+            throw new WorkspaceException(DENIED);
+        }
+        checkAdmission();
+        verifyDescriptor(this::checkAdmission);
+        DiscoveryResult result = survey(progress).result();
+        verifyDescriptor(this::checkAdmission);
+        checkAdmission();
+        return result;
     }
 
     Survey survey(DiscoveryInventory.Progress progress) throws WorkspaceException {

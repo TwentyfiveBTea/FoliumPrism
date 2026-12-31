@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * 本次分析预检后确定的根绑定及逻辑范围。任务受理时按该范围取得基准，
@@ -29,12 +30,23 @@ public final class InputPlan {
     public interface Progress extends DiscoveryInventory.Progress {
 
         default void reading(int project, long bytes) {}
+
+        /**
+         * 已完成所有原仓访问，释放扫描许可后按模块申请独立进程许可
+         */
+        default void dispatch() {}
     }
 
     /**
      * 缺口由发现清单解释，全部不可用时没有输入清单
      */
-    public record Result(DiscoveryResult inventory, InputManifest manifest) {}
+    public record Result(DiscoveryResult inventory, InputManifest manifest) {
+
+        public Result {
+            // 所有任务在交付前统一处理清单，内部复核和输入指纹仍沿用原始逻辑路径
+            inventory = inventory.disclosed();
+        }
+    }
 
     @FunctionalInterface
     interface Checkpoint {
@@ -95,6 +107,7 @@ public final class InputPlan {
      * 复核受理时的会话登记，重绑后旧任务不得交付
      */
     public void checkBinding() throws WorkspaceException {
+        workspace.checkAdmission();
         binding.check();
     }
 
@@ -106,9 +119,31 @@ public final class InputPlan {
     }
 
     /**
+     * 已通过逐次准入的运行在副本存活期间交付输入，结果中不包含进程句柄和槽位
+     */
+    public Result freeze(Progress progress, UUID runId) throws WorkspaceException {
+        return new InputFreeze(workspace, files, binding, task.budget(), progress)
+                .run(scopeId, file -> null, runId);
+    }
+
+    /**
+     * 只有经过完整准入的任务才能走重新鉴权、发现和派发的重试路径
+     */
+    public boolean isolated() {
+        return workspace.session() != null;
+    }
+
+    /**
+     * 宿主只保留本次已核验的错误流计量
+     */
+    public long logBytes() {
+        return isolated() ? workspace.session().logBytes() : 0;
+    }
+
+    /**
      * 包内虚构语料可交付人工核实的字段，不能接触私有副本
      */
     Result freeze(Progress progress, Projection projection) throws WorkspaceException {
-        return new InputFreeze(workspace, files, binding, task.budget(), progress).run(scopeId, projection);
+        return new InputFreeze(workspace, files, binding, task.budget(), progress).run(scopeId, projection, null);
     }
 }

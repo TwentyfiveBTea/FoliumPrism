@@ -11,6 +11,7 @@ import io.foliumprism.application.task.TaskSource.Plan;
 import io.foliumprism.application.task.TaskSource.Revision;
 import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.ExecutionResources.Reservation;
 import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.workspace.access.DiscoveryPlan;
 import io.foliumprism.workspace.access.InputPlan;
@@ -37,7 +38,7 @@ import static io.foliumprism.api.task.enums.TaskCode.*;
 
 /**
  * 同一会话的任务和结果由一个协调器管理。登记、取消和生效决定使用同一把锁，耗时工作在锁外执行
- * 只保留会话内回执与结果引用，不提供仓库准入或持久发布
+ * 只保留会话内回执与结果引用。清单仅限获准元数据，分析先核验隔离环境再从固定副本派发
  */
 public final class TaskCoordinator implements AutoCloseable {
 
@@ -85,7 +86,28 @@ public final class TaskCoordinator implements AutoCloseable {
      * 预检通过后返回独立任务号，拒绝时不登记任务
      */
     public synchronized UUID start(AnalysisRequest request) {
-        return submit(request, null, null, null, null);
+        return submit(request, null, null, null, null, null);
+    }
+
+    /**
+     * 只有协调器能在鉴权并预留在途额度后创建此凭据。预检结果只交给持有扫描许可的任务
+     */
+    public final class InventoryPermit implements Runnable {
+
+        private final Runnable check;
+
+        private InventoryPermit(AnalysisRequest request, Revision revision, Reservation reservation) {
+            check = guard(request, revision, reservation);
+        }
+
+        public ExecutionResources resources() {
+            return resources;
+        }
+
+        @Override
+        public void run() {
+            check.run();
+        }
     }
 
     /**
@@ -95,10 +117,38 @@ public final class TaskCoordinator implements AutoCloseable {
     public UUID startDiscovery(DiscoveryPlan plan) throws WorkspaceException {
         AnalysisRequest request = plan.task();
         Revision revision = preflight(request);
-        WorkspaceDiscovery discovery = plan.prepare(() -> checkRevision(revision, preflight(request)));
-        synchronized (this) {
-            return submit(request, null, discovery, null, revision);
+        try (Reservation reservation = reserve(request)) {
+            WorkspaceDiscovery discovery = plan.prepareDiscovery(new InventoryPermit(request, revision, reservation));
+            synchronized (this) {
+                discovery.checkAdmission();
+                return submit(request, null, discovery, null, revision, reservation);
+            }
         }
+    }
+
+    private Reservation reserve(AnalysisRequest request) {
+        try {
+            Reservation admission = resources.reserveAdmission(request.workspaceId());
+            if (admission == null) {
+                throw new TaskException(BUSY);
+            }
+            return admission;
+        } catch (RejectedExecutionException closed) {
+            throw new TaskException(INVALID_STATE);
+        }
+    }
+
+    /**
+     * 同一单调时钟覆盖排队、启动、预检和本次已登记的执行，禁止通过重新打开目录延长预算
+     */
+    private Runnable guard(AnalysisRequest request, Revision revision, Reservation reservation) {
+        long deadline = reservation.startedNanos() + TimeUnit.MILLISECONDS.toNanos(request.budget().limit(TASK_MILLIS));
+        return () -> {
+            checkRevision(revision, preflight(request));
+            if (System.nanoTime() - deadline >= 0) {
+                throw new TaskException(TIMEOUT);
+            }
+        };
     }
 
     private synchronized Revision preflight(AnalysisRequest request) {
@@ -118,15 +168,31 @@ public final class TaskCoordinator implements AutoCloseable {
      * 在排队前记录生效基准，固定输入不会推进该基准
      */
     public InputTask startInput(DiscoveryPlan plan, WorkspaceRegistry registry) throws WorkspaceException {
+        return startInput(new InputIntent(plan, registry), null);
+    }
+
+    record InputIntent(DiscoveryPlan plan, WorkspaceRegistry registry) {}
+
+    private InputTask startInput(InputIntent intent, TaskRun previous) throws WorkspaceException {
+        DiscoveryPlan plan = intent.plan();
         Revision revision = preflight(plan.task());
-        Runnable check = () -> checkRevision(revision, preflight(plan.task()));
-        WorkspaceDiscovery workspace = plan.prepare(check);
-        InputPlan input = workspace.register(registry, check);
-        synchronized (this) {
-            checkRevision(revision, authorize(plan.task()));
-            input.checkBinding();
-            UUID id = submit(input.task(), null, null, input, revision);
-            return new InputTask(id, input.task());
+        try (Reservation reservation = reserve(previous == null ? plan.task() : previous.request)) {
+            Runnable check = guard(plan.task(), revision, reservation);
+            WorkspaceDiscovery workspace = plan.prepare(resources, check);
+            InputPlan input = workspace.register(intent.registry(), check);
+            if (previous != null && (!input.isolated() || !previous.request.equals(input.task()))) {
+                throw new TaskException(INPUT_CHANGED);
+            }
+            synchronized (this) {
+                check.run();
+                input.checkBinding();
+                UUID parent = previous == null ? null : previous.id;
+                UUID id = submit(input.task(), parent, null, input, revision, reservation);
+                if (input.isolated()) {
+                    runs.get(id).inputIntent = intent;
+                }
+                return new InputTask(id, input.task());
+            }
         }
     }
 
@@ -147,12 +213,23 @@ public final class TaskCoordinator implements AutoCloseable {
     /**
      * 按原意图重新鉴权和发现输入，原任务回执保持不变
      */
-    public synchronized UUID retry(UUID workspace, UUID id) {
-        TaskRun previous = find(workspace, id);
-        if (!previous.retryable()) {
-            throw new TaskException(INVALID_STATE);
+    public UUID retry(UUID workspace, UUID id) {
+        TaskRun previous;
+        synchronized (this) {
+            previous = find(workspace, id);
+            if (!previous.retryable()) {
+                throw new TaskException(INVALID_STATE);
+            }
+            if (previous.inputIntent == null) {
+                return submit(previous.request, previous.id, null, null, null, null);
+            }
         }
-        return submit(previous.request, previous.id, null, null, null);
+        // 重试不复用旧的隔离会话、已打开的输入或进程，预检期间不占任务锁
+        try {
+            return startInput(previous.inputIntent, previous).id();
+        } catch (WorkspaceException rejected) {
+            throw new TaskException(classify(rejected));
+        }
     }
 
     /**
@@ -224,7 +301,7 @@ public final class TaskCoordinator implements AutoCloseable {
     }
 
     private UUID submit(AnalysisRequest request, UUID parent, WorkspaceDiscovery discovery,
-                        InputPlan input, Revision expected) {
+                        InputPlan input, Revision expected, Reservation reservation) {
         if (closed || resources.isClosed()) {
             throw new TaskException(INVALID_STATE);
         }
@@ -234,10 +311,11 @@ public final class TaskCoordinator implements AutoCloseable {
         }
         TaskRun run = new TaskRun(request, parent, revision,
                 discovery == null ? base(request) : EMPTY, discovery != null || input != null,
-                visibleVersion(new Scope(request), revision) != null);
+                visibleVersion(new Scope(request), revision) != null,
+                reservation == null ? System.nanoTime() : reservation.startedNanos());
         try {
             run.lease = resources.tryAdmit(request.workspaceId(), run.id, () -> execute(run, discovery, input),
-                    () -> stop(run, CANCELLED), () -> cleanupTimeout(run));
+                    () -> stop(run, CANCELLED), () -> cleanupTimeout(run), reservation);
             if (run.lease == null) {
                 throw new TaskException(BUSY);
             }
@@ -349,6 +427,16 @@ public final class TaskCoordinator implements AutoCloseable {
             }
 
             @Override
+            public void dispatch() {
+                synchronized (TaskCoordinator.this) {
+                    TaskCoordinator.this.check(run);
+                    run.lease.releaseProcessing();
+                    run.dispatching = true;
+                    run.enter(TaskStage.PARSE);
+                }
+            }
+
+            @Override
             public boolean reserve(long bytes) {
                 return run.lease.reserve(bytes, 0);
             }
@@ -369,14 +457,17 @@ public final class TaskCoordinator implements AutoCloseable {
                     run.begin();
                 }
                 if (input != null) {
-                    prepared = input.freeze(progress(run));
+                    prepared = input.freeze(progress(run), run.id);
                 } else if (discovery != null) {
                     prepared = new InputPlan.Result(discovery.discover(progress(run)), null);
+                    discovery.checkAdmission();
                 } else {
                     process(run, source.discover(run.attempt));
                 }
             } finally {
-                run.lease.releaseProcessing();
+                if (!run.dispatching) {
+                    run.lease.releaseProcessing();
+                }
             }
             if (!run.inventoryOnly) {
                 synchronized (this) {
@@ -400,6 +491,9 @@ public final class TaskCoordinator implements AutoCloseable {
         } finally {
             synchronized (this) {
                 try {
+                    if (input != null) {
+                        run.logBytes = input.logBytes();
+                    }
                     complete(run, result, input, prepared, failure);
                 } finally {
                     release(run);
@@ -419,7 +513,10 @@ public final class TaskCoordinator implements AutoCloseable {
         if (run.state.terminal()) {
             return;
         }
-        if (run.stop != null && failure != COMMIT_UNKNOWN) {
+        if (failure == CLEANUP_TIMEOUT) {
+            run.enter(TaskStage.CLEANUP);
+            run.fail(CLEANUP_TIMEOUT);
+        } else if (run.stop != null && failure != COMMIT_UNKNOWN) {
             run.fail(run.stop);
         } else if (failure != null) {
             run.fail(failure);

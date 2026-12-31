@@ -1,7 +1,9 @@
 package io.foliumprism.workspace.access;
 
 import io.foliumprism.api.task.enums.ResourceLimit;
-import io.foliumprism.execution.enums.WorkerInput;
+import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.isolation.WorkerIsolation;
 import io.foliumprism.workspace.access.SecureFileAccess.DirectoryRequest;
 import io.foliumprism.workspace.access.SecureFileAccess.Identity;
 import io.foliumprism.workspace.access.SecureFileAccess.ReadRequest;
@@ -41,20 +43,16 @@ final class WorkspaceAccess {
     }
 
     /**
-     * 仓库分析必须在首次打开目录前核验隔离能力。实验策略、环境变量和仓库配置都不能授予资格
+     * 在打开第一个目录之前复验隔离能力。仅在成功时向宿主提供绑定本次授权的访问器
      */
-    static WorkspaceAccess forAnalysis(Path input, Path scratch, Path output) throws WorkspaceException {
-        requireIsolation();
-        return authorize(input, scratch, output);
+    static GuardedFileAccess requireIsolation(WorkerIsolation isolation, ExecutionResources resources,
+                                              TaskBudget budget, Runnable check, FileAccessProvider provider)
+            throws WorkspaceException {
+        WorkerIsolation.Session session = isolation.open(resources, budget, check);
+        return new GuardedFileAccess(provider.open(), session);
     }
 
-    static void requireIsolation() throws WorkspaceException {
-        if (!WorkerInput.REPOSITORY.isSupported()) {
-            throw new WorkspaceException(ISOLATION_UNAVAILABLE);
-        }
-    }
-
-    // 独立验证宿主读写边界，不启动解析器。分析入口只走 forAnalysis
+    // 包内单文件宿主边界测试。正式工作区只使用逐次复验的访问器
     static WorkspaceAccess authorize(Path input, Path scratch, Path output) throws WorkspaceException {
         SecureFileAccess files = FileAccessProvider.current();
         Root source = root(files, input, false);

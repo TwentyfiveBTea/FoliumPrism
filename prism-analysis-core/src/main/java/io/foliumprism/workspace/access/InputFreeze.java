@@ -1,6 +1,10 @@
 package io.foliumprism.workspace.access;
 
 import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.api.task.enums.TaskCode;
+import io.foliumprism.application.task.exception.TaskException;
+import io.foliumprism.execution.protocol.WorkerProtocol.Module;
+import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
 import io.foliumprism.workspace.access.GitMetadata.Observation;
 import io.foliumprism.workspace.access.GitMetadata.Version;
 import io.foliumprism.workspace.access.SecureFileAccess.Entry;
@@ -19,9 +23,11 @@ import io.foliumprism.workspace.input.SourceText;
 
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.*;
 import static io.foliumprism.workspace.enums.Inclusion.*;
@@ -62,7 +68,10 @@ final class InputFreeze implements DiscoveryInventory.Progress {
      * 首次枚举固定文件版本。复核时不复用枚举结果，重新验证整个选择和实际字节，
      * 包括没有进入公开指纹的配置值
      */
-    InputPlan.Result run(String scopeId, InputPlan.Projection projection) throws WorkspaceException {
+    InputPlan.Result run(String scopeId, InputPlan.Projection projection, UUID runId) throws WorkspaceException {
+        if (workspace.session() != null && runId == null) {
+            throw new WorkspaceException(DENIED);
+        }
         checkpoint();
         workspace.verifyDescriptor(this::checkpoint);
         Survey first = workspace.survey(this);
@@ -112,7 +121,50 @@ final class InputFreeze implements DiscoveryInventory.Progress {
             throw new WorkspaceException(INVALID_INPUT);
         }
         checkpoint();
+        if (workspace.session() != null) {
+            dispatch(manifest, runId);
+        }
         return new InputPlan.Result(inventory, manifest);
+    }
+
+    /**
+     * 清单已经按仓库键和相对路径排序。按相同逻辑键交付冻结字节，不根据清单重新访问文件
+     * 同一进程只接触一个模块，通道获得逻辑标识和类型，不传路径、仓库键或目录句柄
+     */
+    private void dispatch(InputManifest manifest, UUID runId) throws WorkspaceException {
+        progress.dispatch();
+        Map<String, Map<String, File>> byRepository = new HashMap<>();
+        for (File file : inventory.files()) {
+            byRepository.computeIfAbsent(file.project().repoKey(), ignored -> new HashMap<>()).put(file.path(), file);
+        }
+        List<InputManifest.Identity> identities = manifest.files();
+        int cursor = 0;
+        while (cursor < identities.size()) {
+            InputManifest.Identity first = identities.get(cursor);
+            Map<String, File> files = byRepository.get(first.repoKey());
+            progress.reading(files.get(first.path()).project().index(), copied);
+            List<Slot> slots = new ArrayList<>();
+            do {
+                checkpoint();
+                InputManifest.Identity identity = identities.get(cursor++);
+                File file = files.get(identity.path());
+                slots.add(new Slot(identity.fileId(), InputManifest.kind(file), snapshots.remove(file).content()));
+            } while (cursor < identities.size() && first.moduleId().equals(identities.get(cursor).moduleId()));
+            workspace.session().transfer(new Module(runId, first.moduleId(), slots), this::checkTransfer);
+            progress.reading(0, copied);
+        }
+        if (!snapshots.isEmpty()) {
+            throw new WorkspaceException(CHANGED);
+        }
+        checkpoint();
+    }
+
+    private void checkTransfer() {
+        try {
+            checkpoint();
+        } catch (WorkspaceException changed) {
+            throw new TaskException(TaskCode.INPUT_CHANGED);
+        }
     }
 
     private void verifyBytes(Survey first) throws WorkspaceException {

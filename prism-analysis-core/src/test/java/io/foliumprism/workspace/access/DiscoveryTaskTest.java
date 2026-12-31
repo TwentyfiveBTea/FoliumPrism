@@ -49,8 +49,8 @@ class DiscoveryTaskTest extends WorkspaceDirectories {
 
     private DiscoveryPlan scan(SecureFileAccess files, AnalysisRequest task) throws WorkspaceException {
         WorkspaceRequest paths = WorkspaceRequest.create(directory, List.of(input), null, List.of());
-        return new DiscoveryPlan(task, check -> WorkspaceDiscovery.prepare(paths,
-                new DiscoveryPolicy(Set.of(input), Set.of()), task.budget(), null, files, check));
+        InventoryAdmission admission = new InventoryAdmission(WorkspaceDirectories::inventoryHost, () -> files);
+        return DiscoveryPlan.forScan(task, paths, new DiscoveryPolicy(Set.of(input), Set.of()), admission);
     }
 
     @Test

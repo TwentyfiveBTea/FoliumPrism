@@ -39,7 +39,7 @@ class WorkspaceDiscoveryTest extends WorkspaceDirectories {
         Path missing = directory.resolve("missing");
         DiscoveryPolicy policy = new DiscoveryPolicy(Set.of(missing), Set.of());
         WorkspaceRequest external = WorkspaceRequest.create(directory, List.of(), Path.of("unknown.yml"), List.of());
-        assertEquals(ISOLATION_UNAVAILABLE, assertThrows(WorkspaceException.class,
+        assertEquals(DENIED, assertThrows(WorkspaceException.class,
                 () -> DiscoveryPlan.forScan(task, external, new DiscoveryPolicy(
                         policy.roots(), Set.of(), external.workspace())).prepare()).reason());
         OutputPlan plan = OutputPlan.create(directory, directory, output, scratch, Path.of("result"));
