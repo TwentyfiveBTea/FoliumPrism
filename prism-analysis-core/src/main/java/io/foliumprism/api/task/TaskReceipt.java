@@ -28,9 +28,19 @@ public record TaskReceipt(UUID runId, UUID parentRunId, AnalysisRequest request,
     /**
      * 尚未完成发现时 total 为 null。结束后未处理数包含中断时在途的文件
      * 阶段耗时按单调时钟统计，未进入的阶段不填零
+     * enumerated 含随后被排除的项，discovered 只计当前已纳入的文件，均不代表已解析
      */
     public record Progress(Integer total, int succeeded, int failed, int skipped, int unprocessed,
-                           long inputBytes, long logBytes, Map<TaskStage, Long> stageNanos) {
+                           long inputBytes, long logBytes, Map<TaskStage, Long> stageNanos,
+                           int enumerated, int discovered) {
+
+        /**
+         * 沿用尚未报告枚举进度的任务构造方式
+         */
+        public Progress(Integer total, int succeeded, int failed, int skipped, int unprocessed,
+                        long inputBytes, long logBytes, Map<TaskStage, Long> stageNanos) {
+            this(total, succeeded, failed, skipped, unprocessed, inputBytes, logBytes, stageNanos, 0, 0);
+        }
 
         public Progress {
             stageNanos = Map.copyOf(stageNanos);

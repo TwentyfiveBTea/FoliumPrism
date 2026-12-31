@@ -15,6 +15,7 @@ import io.foliumprism.application.task.TaskSource.Problem;
 import io.foliumprism.application.task.enums.InputKind;
 import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.workspace.discovery.DiscoveryResult;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -41,6 +42,7 @@ final class TaskRun {
     final Version base;
     final TaskSource.Attempt attempt;
     final TaskBudget budget;
+    final boolean discoveryOnly;
     final long createdNanos = System.nanoTime();
     final Map<UUID, Long> moduleNanos = new HashMap<>();
     final List<UUID> accepted = new ArrayList<>();
@@ -59,6 +61,9 @@ final class TaskRun {
     long memoryBytes;
     long tempBytes;
     Integer total;
+    int enumerated;
+    int discovered;
+    DiscoveryResult inventory;
     private long inputBytes;
     private long logBytes;
     private int failed;
@@ -70,11 +75,12 @@ final class TaskRun {
     private Version committed;
     private UUID resultId;
 
-    TaskRun(AnalysisRequest request, UUID parent, TaskSource.Revision revision, Version base) {
+    TaskRun(AnalysisRequest request, UUID parent, TaskSource.Revision revision, Version base, boolean discoveryOnly) {
         this.request = request;
         this.parent = parent;
         this.revision = revision;
         this.base = base;
+        this.discoveryOnly = discoveryOnly;
         this.attempt = new TaskSource.Attempt(id, request, revision);
         this.budget = request.budget();
     }
@@ -199,6 +205,32 @@ final class TaskRun {
         enter(TaskStage.VERIFY);
     }
 
+    /**
+     * 发现阶段的文件尚未解析，独立统计，不向已验证文件列表写入临时标识
+     * 每类缺口只生成一条摘要，原始数量和明细由清单保留
+     */
+    void finishDiscovery(DiscoveryResult result) {
+        result.counts().forEach((reason, count) -> {
+            TaskCode issue = reason.issue();
+            if (issue != null) {
+                report(issue, null, null);
+                counts.merge(issue, count - 1, Integer::sum);
+            }
+        });
+        inventory = result;
+        if (result.files().isEmpty()) {
+            fail(counts.containsKey(FILE_LIMIT) || counts.containsKey(RESOURCE_LIMIT)
+                    ? RESOURCE_LIMIT : NO_USABLE_INPUT);
+            return;
+        }
+        if (result.complete()) {
+            total = discovered;
+        }
+        transition(VERIFYING);
+        transition(result.complete() ? SUCCEEDED : PARTIAL);
+        endedAt = Instant.now();
+    }
+
     void finish(UUID result, Version version) {
         transition(incomplete() ? PARTIAL : SUCCEEDED);
         resultId = result;
@@ -214,17 +246,18 @@ final class TaskRun {
     }
 
     boolean retryable() {
-        return state == PARTIAL || (reason != null && reason.retryable());
+        return !discoveryOnly && (state == PARTIAL || reason != null && reason.retryable());
     }
 
     TaskReceipt receipt() {
-        int pending = total == null ? 0 : total - accepted.size() - failed - skipped;
+        int succeeded = inventory == null ? accepted.size() : discovered;
+        int pending = total == null ? 0 : total - succeeded - failed - skipped;
         Map<TaskStage, Long> elapsed = new EnumMap<>(stageNanos);
         if (!state.terminal()) {
             elapsed.put(stage, System.nanoTime() - stageStarted);
         }
-        TaskReceipt.Progress progress = new TaskReceipt.Progress(total, accepted.size(), failed, skipped,
-                pending, inputBytes, logBytes, elapsed);
+        TaskReceipt.Progress progress = new TaskReceipt.Progress(total, succeeded, failed, skipped,
+                pending, inputBytes, logBytes, elapsed, enumerated, discovered);
         return new TaskReceipt(id, parent, request, state, stage, createdAt, startedAt, endedAt, progress,
                 reason, diagnostics, counts, truncated, retryable(), base, committed, resultId,
                 resultId == null ? List.of() : accepted);
