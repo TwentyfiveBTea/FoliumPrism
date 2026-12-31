@@ -1,0 +1,281 @@
+package io.foliumprism.worker.protocol;
+
+import tools.jackson.core.StreamReadConstraints;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.core.json.JsonFactory;
+import tools.jackson.core.json.JsonWriteFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+/**
+ * 每个受限进程只接收一个模块。封口后只按槽位访问内存副本，不接收任何宿主路径
+ * 当前能力只核验输入字节和编码，不提取业务语义
+ */
+public final class WorkerMain {
+
+    private static final int MEMORY_EXIT = 3;
+    private static final int MAX_FRAME_BYTES = 1024 * 1024;
+    private static final int MAX_INPUT_BYTES = 128 * 1024 * 1024;
+    private static final int MAX_DIAGNOSTICS = 5_000;
+    private static final int MAX_FILES = 10_000;
+    private static final int JAVA_BYTES = 2 * 1024 * 1024;
+    private static final int CONFIG_BYTES = 256 * 1024;
+    private static final int MAX_STRING_BYTES = 128 * 1024;
+    private static final int CHUNK_BYTES = MAX_STRING_BYTES / 4 * 3;
+    private static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
+                    .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(1)
+                            .maxNameLength(32).maxStringLength(MAX_STRING_BYTES).maxNumberLength(10).build())
+                    .build())
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .disable(JsonWriteFeature.ESCAPE_FORWARD_SLASHES)
+            .build();
+
+    private final InputStream input;
+    private final OutputStream output;
+    private final MessageDigest inputs = digest();
+    private final Map<String, String> identity;
+    private final int frameLimit;
+    private final int byteLimit;
+    private int received;
+    private int sent;
+
+    private WorkerMain(InputStream input, OutputStream output) throws IOException {
+        this.input = new BufferedInputStream(input);
+        this.output = output;
+        Map<?, ?> hello = read(MAX_FRAME_BYTES);
+        String task = text(hello, "task");
+        String channel = text(hello, "channel");
+        String module = text(hello, "module");
+        require(UUID.fromString(task).toString().equals(task) && UUID.fromString(channel).toString().equals(channel)
+                && module.matches("module_[0-9a-f]{64}"));
+        identity = Map.of("task", task, "channel", channel, "module", module);
+        frameLimit = number(hello, "frame_bytes");
+        byteLimit = number(hello, "input_bytes");
+        require(frameLimit <= MAX_FRAME_BYTES && byteLimit <= MAX_INPUT_BYTES && JSON.writeValueAsBytes(hello).length < frameLimit);
+        validate(hello, "HELLO", 4);
+        require("VERIFY_INPUT".equals(hello.get("capability")) && number(hello, "worker_protocol") == 1);
+    }
+
+    /**
+     * 不允许通过启动参数覆盖模块、输入或策略。失败时非零退出，禁止回显异常及通信内容
+     */
+    public static void main(String[] args) {
+        int status = execute(args, System.in, System.out);
+        if (status != 0) {
+            System.exit(status);
+        }
+    }
+
+    /**
+     * 直接内存等由 Java 抛出的内存不足也使用受限 JVM 内存耗尽的退出码
+     */
+    static int execute(String[] args, InputStream input, PrintStream output) {
+        try {
+            require(args.length == 0);
+            exchange(input, output);
+            require(!output.checkError());
+            return 0;
+        } catch (OutOfMemoryError exhausted) {
+            return MEMORY_EXIT;
+        } catch (IOException | RuntimeException failure) {
+            return 1;
+        }
+    }
+
+    static void exchange(InputStream input, OutputStream output) throws IOException {
+        try {
+            new WorkerMain(input, output).run();
+        } catch (InterruptedIOException cancelled) {
+            throw new InterruptedIOException("工作进程已取消");
+        } catch (RuntimeException | IOException failure) {
+            throw new IOException("工作进程协议校验失败");
+        }
+    }
+
+    private void run() throws IOException {
+        send("READY", Map.of("worker_protocol", 1, "capability", "VERIFY_INPUT",
+                "java", Runtime.version().toString()), null);
+        Map<?, ?> begin = receive("BEGIN", 2);
+        int count = number(begin, "files");
+        require(count > 0 && count <= MAX_FILES && number(begin, "language") == 21);
+        Set<String> files = new HashSet<>();
+        List<Slot> slots = new ArrayList<>(count);
+        int remaining = byteLimit;
+        for (int index = 1; index <= count; index++) {
+            Slot slot = readSlot(index, remaining);
+            require(files.add(slot.file()));
+            remaining -= slot.content().remaining();
+            slots.add(slot);
+        }
+        Map<?, ?> seal = receive("SEAL", 1);
+        require(remaining == 0 && finish(inputs).equals(seal.get("sha256")) && input.read() == -1);
+        acknowledge(slots);
+    }
+
+    /**
+     * 校验完整的分块序列和原文摘要。空文件也须提交一帧，非末块长度固定，避免碎片耗尽预算
+     */
+    private Slot readSlot(int index, int remaining) throws IOException {
+        Map<?, ?> frame = receive("INPUT", 7);
+        String file = text(frame, "file");
+        String kind = text(frame, "kind");
+        String sha = text(frame, "sha256");
+        int length = number(frame, "bytes");
+        int limit = switch (kind) {
+            case "JAVA" -> JAVA_BYTES;
+            case "YAML", "PROPERTIES" -> CONFIG_BYTES;
+            default -> throw new IOException();
+        };
+        require(file.matches("file_[0-9a-f]{64}") && length <= remaining && length <= limit);
+        ByteBuffer buffer = ByteBuffer.allocate(length);
+        while (true) {
+            require(index == number(frame, "slot") && file.equals(frame.get("file"))
+                    && kind.equals(frame.get("kind")) && sha.equals(frame.get("sha256"))
+                    && length == number(frame, "bytes") && buffer.position() == number(frame, "offset"));
+            String data = text(frame, "data");
+            byte[] chunk = Base64.getDecoder().decode(data);
+            require(chunk.length == Math.min(CHUNK_BYTES, buffer.remaining())
+                    && Base64.getEncoder().encodeToString(chunk).equals(data));
+            buffer.put(chunk);
+            if (!buffer.hasRemaining()) {
+                break;
+            }
+            frame = receive("INPUT", 7);
+        }
+        buffer.flip();
+        MessageDigest hash = digest();
+        hash.update(buffer.asReadOnlyBuffer());
+        require(finish(hash).equals(sha));
+        return new Slot(file, kind, buffer.asReadOnlyBuffer());
+    }
+
+    /**
+     * 只返回固定分类和已授权逻辑身份。配置不报告原文长度或可枚举的原值摘要
+     */
+    private void acknowledge(List<Slot> slots) throws IOException {
+        MessageDigest results = digest();
+        int completed = 0;
+        int problems = 0;
+        for (Slot slot : slots) {
+            completed++;
+            try {
+                int length = UTF_8.newDecoder().decode(slot.content().asReadOnlyBuffer()).length();
+                send("FACT", Map.of("code", "INPUT_VERIFIED", "slot", completed, "file", slot.file(),
+                        "start", 0, "end", "JAVA".equals(slot.kind()) ? length : 0), results);
+            } catch (CharacterCodingException invalid) {
+                require(++problems <= MAX_DIAGNOSTICS);
+                send("PROBLEM", Map.of("code", "INPUT_REJECTED", "slot", completed, "file", slot.file()), results);
+            }
+            send("PROGRESS", Map.of("completed", completed), null);
+        }
+        send("DONE", Map.of("facts", completed - problems, "problems", problems, "sha256", finish(results)), null);
+    }
+
+    private record Slot(String file, String kind, ByteBuffer content) {}
+
+    private Map<?, ?> receive(String type, int fields) throws IOException {
+        Map<?, ?> frame = read(frameLimit);
+        if ("CANCEL".equals(frame.get("type"))) {
+            validate(frame, "CANCEL", 0);
+            throw new InterruptedIOException();
+        }
+        validate(frame, type, fields);
+        return frame;
+    }
+
+    private void validate(Map<?, ?> frame, String type, int fields) throws IOException {
+        require(frame.size() == identity.size() + 2 + fields && type.equals(frame.get("type"))
+                && frame.entrySet().containsAll(identity.entrySet()) && number(frame, "seq") == ++received);
+    }
+
+    /**
+     * 单帧仅接受规范 ASCII JSON。二进制数据以 Base64 传入，换行符同时计入帧长和顺序摘要
+     */
+    private Map<?, ?> read(int limit) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        while (true) {
+            int next = input.read();
+            require(bytes.size() < limit && next >= 0 && next < 128);
+            if (next == '\n') {
+                break;
+            }
+            bytes.write(next);
+        }
+        byte[] line = bytes.toByteArray();
+        Map<?, ?> frame = JSON.readValue(line, Map.class);
+        require(java.util.Arrays.equals(line, JSON.writeValueAsBytes(new TreeMap<>(frame))));
+        if ("INPUT".equals(frame.get("type"))) {
+            inputs.update(line);
+            inputs.update((byte) '\n');
+        }
+        return frame;
+    }
+
+    private void send(String type, Map<String, ?> fields, MessageDigest digest) throws IOException {
+        Map<String, Object> frame = new TreeMap<>(identity);
+        frame.put("seq", ++sent);
+        frame.put("type", type);
+        frame.putAll(fields);
+        byte[] line = JSON.writeValueAsBytes(frame);
+        require(line.length < frameLimit);
+        if (digest != null) {
+            digest.update(line);
+            digest.update((byte) '\n');
+        }
+        output.write(line);
+        output.write('\n');
+        output.flush();
+    }
+
+    private static int number(Map<?, ?> frame, String key) throws IOException {
+        require(frame.get(key) instanceof Integer value && value >= 0);
+        return (Integer) frame.get(key);
+    }
+
+    private static String text(Map<?, ?> frame, String key) throws IOException {
+        require(frame.get(key) instanceof String);
+        return (String) frame.get(key);
+    }
+
+    private static MessageDigest digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    private static String finish(MessageDigest digest) {
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void require(boolean valid) throws IOException {
+        if (!valid) {
+            throw new IOException();
+        }
+    }
+}

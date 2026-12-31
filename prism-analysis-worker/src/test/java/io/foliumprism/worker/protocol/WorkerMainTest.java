@@ -1,0 +1,136 @@
+package io.foliumprism.worker.protocol;
+
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.io.PrintStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.List;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.*;
+
+class WorkerMainTest {
+
+    private static final String CHANNEL = "4d2088db-4918-41c9-a02a-b74cf1068739";
+    private static final String MODULE = "module_" + "1".repeat(64);
+    private static final String FILE = "file_" + "2".repeat(64);
+    private static final String TASK = "e7f0fc4e-d867-42df-a30e-7b187f995df9";
+
+    private static final String HELLO = """
+            {"capability":"VERIFY_INPUT","channel":"%s","frame_bytes":1048576,"input_bytes":13,"module":"%s","seq":1,"task":"%s","type":"HELLO","worker_protocol":1}
+            """.formatted(CHANNEL, MODULE, TASK);
+    private static final String BEGIN = """
+            {"channel":"%s","files":1,"language":21,"module":"%s","seq":2,"task":"%s","type":"BEGIN"}
+            """.formatted(CHANNEL, MODULE, TASK);
+    private static final String INPUT = """
+            {"bytes":13,"channel":"%s","data":"Y2xhc3MgVXNlciB7fQ==","file":"%s","kind":"JAVA","module":"%s","offset":0,"seq":3,"sha256":"e844db918ab5ec9ef4574b9d6ba5252cc6170c2000c4d60d2a89f7123d0d64de","slot":1,"task":"%s","type":"INPUT"}
+            """.formatted(CHANNEL, FILE, MODULE, TASK);
+    private static final String SEAL = """
+            {"channel":"%s","module":"%s","seq":4,"sha256":"c68087d1151c81c07be77ab60469a27978798f571cf7acd4afb340e3b9fa2bc1","task":"%s","type":"SEAL"}
+            """.formatted(CHANNEL, MODULE, TASK);
+
+    @Test
+    void distinguishesMemoryExhaustionFromInvalidFramesWithoutDisclosingInput() {
+        InputStream exhausted = new InputStream() {
+
+            @Override
+            public int read() {
+                throw new OutOfMemoryError("synthetic_secret");
+            }
+        };
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        try (PrintStream output = new PrintStream(data)) {
+            assertEquals(3, WorkerMain.execute(new String[0], exhausted, output));
+            assertEquals(1, WorkerMain.execute(new String[0], InputStream.nullInputStream(), output));
+        }
+        assertEquals(0, data.size());
+    }
+
+    @Test
+    void acceptsOneSealedModuleAndReturnsOnlyVerifiedIdentityAndRange() throws IOException {
+        String output = exchange(HELLO + BEGIN + INPUT + SEAL);
+        List<String> lines = output.lines().toList();
+        assertEquals(4, lines.size());
+        assertTrue(lines.getFirst().contains("\"type\":\"READY\""));
+        assertTrue(lines.get(1).contains("\"code\":\"INPUT_VERIFIED\",\"end\":13"));
+        assertTrue(lines.get(1).contains(FILE));
+        assertTrue(lines.get(2).contains("\"completed\":1"));
+        assertTrue(lines.getLast().contains("879f511c44f057d295f8db555b7a62c82660b7f5ea2048546ff7dcee61290e3c"));
+        assertFalse(output.contains("Y2xhc3MgVXNlciB7fQ=="));
+        assertFalse(output.contains("e844db918ab5ec"));
+    }
+
+    @Test
+    void rejectsUntrustedHelloWithoutEchoingItsContents() {
+        for (String hello : List.of("{\"unknown\":\"synthetic_secret\"}\n", HELLO.replace("VERIFY_INPUT", "EXEC"),
+                HELLO.replace("1048576", "1048577"), HELLO.replace(":1}", ":2}"), HELLO.replace(":1}", ":1,\"worker_protocol\":1}"),
+                HELLO.replace("13,", "134217729,"), HELLO.replace(TASK, "../config"),
+                HELLO.stripTrailing() + "{}\n", HELLO.stripTrailing(), " ".repeat(1024 * 1024) + "\n")) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            IOException failure = assertThrows(IOException.class, () -> WorkerMain.exchange(
+                    new ByteArrayInputStream(hello.getBytes(UTF_8)), output));
+            assertFalse(failure.getMessage().contains("synthetic_secret"));
+            assertNull(failure.getCause());
+            assertEquals(0, output.size());
+        }
+    }
+
+    @Test
+    void rejectsIncompleteOrExtendedStreamsBeforeReturningAnyFact() {
+        String cancel = """
+                {"channel":"%s","module":"%s","seq":2,"task":"%s","type":"CANCEL"}
+                """.formatted(CHANNEL, MODULE, TASK);
+        assertThrows(InterruptedIOException.class, () -> exchange(HELLO + cancel));
+        for (String sequence : List.of(BEGIN + INPUT, BEGIN + SEAL, BEGIN + INPUT + SEAL + INPUT,
+                BEGIN + INPUT + SEAL + "\n", BEGIN + INPUT + SEAL.replace("c68087d1", "c68087d0"),
+                BEGIN + INPUT + INPUT + SEAL, cancel + BEGIN, BEGIN.replace("21,", "8,") + INPUT + SEAL)) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            assertThrows(IOException.class, () -> WorkerMain.exchange(
+                    new ByteArrayInputStream((HELLO + sequence).getBytes(UTF_8)), output));
+            assertEquals(1, output.toString(UTF_8).lines().count());
+        }
+    }
+
+    @Test
+    void rejectsSubstitutionEvenWhenTheSealMatchesTheChangedFrame() throws NoSuchAlgorithmException {
+        for (String frame : List.of(INPUT.replace(CHANNEL, TASK), INPUT.replace(TASK, CHANNEL),
+                INPUT.replace(FILE, "/user/path"), INPUT.replace(MODULE, "module_" + "2".repeat(64)),
+                INPUT.replace("JAVA", "EXEC"), INPUT.replace("\"seq\":3", "\"seq\":4"),
+                INPUT.replace("e844db9", "e844da9"), INPUT.replace("\"offset\":0", "\"offset\":1"),
+                INPUT.replace("\"slot\":1", "\"slot\":2"), INPUT.replace("Y2xhc3", "A2xhc3"),
+                INPUT.replace("\"bytes\":13", "\"bytes\":12"), INPUT.replace("Y2xhc3", "##xhc3"))) {
+            String seal = SEAL.replace("c68087d1151c81c07be77ab60469a27978798f571cf7acd4afb340e3b9fa2bc1",
+                    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(frame.getBytes(UTF_8))));
+            assertThrows(IOException.class, () -> exchange(HELLO + BEGIN + frame + seal));
+        }
+    }
+
+    @Test
+    void rejectsUndecodableInputWithOnlyABoundedProblem() throws Exception {
+        byte[] invalid = "class User {}".getBytes(UTF_8);
+        invalid[0] = (byte) 0xff;
+        MessageDigest hash = MessageDigest.getInstance("SHA-256");
+        String frame = INPUT.replace("e844db918ab5ec9ef4574b9d6ba5252cc6170c2000c4d60d2a89f7123d0d64de",
+                HexFormat.of().formatHex(hash.digest(invalid))).replace("Y2xhc3", "/2xhc3");
+        String seal = SEAL.replace("c68087d1151c81c07be77ab60469a27978798f571cf7acd4afb340e3b9fa2bc1",
+                HexFormat.of().formatHex(hash.digest(frame.getBytes(UTF_8))));
+        String output = exchange(HELLO + BEGIN + frame + seal);
+        assertTrue(output.contains("\"type\":\"PROBLEM\""));
+        assertTrue(output.contains("\"problems\":1"));
+        assertTrue(output.contains("\"facts\":0"));
+        assertFalse(output.contains("/2xhc3"));
+    }
+
+    private static String exchange(String request) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        WorkerMain.exchange(new ByteArrayInputStream(request.getBytes(UTF_8)), output);
+        return output.toString(UTF_8);
+    }
+}
