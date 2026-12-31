@@ -65,6 +65,31 @@ public enum TaskCode {
     MISSING_CONFIG(WARN, FIELD, PROVIDE_CONFIG, true),
 
     /**
+     * 目标服务缺少可核验的名称或绑定
+     */
+    UNKNOWN_SERVICE(WARN, RECORD, REVIEW_BINDING, false),
+
+    /**
+     * 显式请求地址尚未解析
+     */
+    UNKNOWN_ADDRESS(WARN, RECORD, PROVIDE_CONFIG, true),
+
+    /**
+     * 已知服务没有兼容的接口
+     */
+    NO_ROUTE(WARN, RECORD, REVIEW_BINDING, false),
+
+    /**
+     * 已知请求直连外部地址，当前范围没有本地目标
+     */
+    DIRECT_EXTERNAL(INFO, RECORD, NONE, false),
+
+    /**
+     * 引用未确定，具体原因及最后可定位的主体见语义判定
+     */
+    UNRESOLVED_REFERENCE(WARN, RECORD, REVIEW_BINDING, false),
+
+    /**
      * 关系证据互相冲突
      */
     BINDING_CONFLICT(WARN, RECORD, REVIEW_BINDING, false),
