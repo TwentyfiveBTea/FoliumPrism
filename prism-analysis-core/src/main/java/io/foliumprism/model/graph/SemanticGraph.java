@@ -1,0 +1,176 @@
+package io.foliumprism.model.graph;
+
+import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.api.task.enums.ResourceLimit;
+import io.foliumprism.api.task.enums.TaskCode;
+import io.foliumprism.model.diagnostic.ModelDiagnostic;
+import io.foliumprism.model.Basis.Dependency;
+import io.foliumprism.model.ModelVersion;
+import io.foliumprism.model.SemanticRecord;
+import io.foliumprism.model.enums.Dimension;
+import io.foliumprism.model.enums.RecordType;
+import io.foliumprism.model.enums.RelationKind;
+import io.foliumprism.model.evidence.SourceEvidence;
+import io.foliumprism.model.relation.Relation;
+import io.foliumprism.resolution.Decision;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
+
+import static io.foliumprism.model.enums.Dimension.BASIS;
+import static io.foliumprism.model.enums.RecordType.SOURCE_EVIDENCE;
+
+/**
+ * 已核验的单版内存图。按记录标识排序建立索引，反向索引引用同一条边
+ * 仅供持有该版本完整授权的宿主使用，不做文件读取、用户可见性裁剪或隐式解析
+ */
+public final class SemanticGraph {
+
+    private record Link(String id, RelationKind kind) {}
+
+    private record Input(String id, Dimension dimension) {}
+
+    private final ModelVersion version;
+    private final List<ModelDiagnostic> diagnostics = new ArrayList<>();
+    private final Map<TaskCode, Integer> diagnosticCounts = new EnumMap<>(TaskCode.class);
+    private final Map<String, SemanticRecord> records;
+    private final Map<RecordType, List<SemanticRecord>> types = new EnumMap<>(RecordType.class);
+    private final Map<String, List<SemanticRecord>> evidenceByOwner = new HashMap<>();
+    private final Map<Link, List<Relation>> outgoing = new HashMap<>();
+    private final Map<Link, List<Relation>> incoming = new HashMap<>();
+    private final Map<Link, List<Decision>> decisions = new HashMap<>();
+    private final Map<Input, List<SemanticRecord>> dependents = new HashMap<>();
+
+    /**
+     * 从已固定的人工事实或受信贡献构建。传入结构边与原判定，判定边由这里统一投影
+     * 检查点由任务提供，负责撤权、取消和时间预算。任何一步失败都不返回半成品
+     */
+    public static SemanticGraph build(ModelVersion version, Iterable<SemanticRecord> inputs,
+                                      TaskBudget budget, Runnable check) {
+        GraphBuilder builder = new GraphBuilder(Objects.requireNonNull(version), budget, check);
+        return new SemanticGraph(version, builder.collect(inputs), budget, builder::checkpoint);
+    }
+
+    private SemanticGraph(ModelVersion version, Map<String, SemanticRecord> records, TaskBudget budget, Runnable check) {
+        this.version = version;
+        this.records = records;
+        for (SemanticRecord record : records.values()) {
+            check.run();
+            add(types, record.fact().type(), record);
+            if (record.fact() instanceof Relation edge) {
+                add(outgoing, new Link(edge.fromId(), edge.kind()), edge);
+                add(incoming, new Link(edge.toId(), edge.kind()), edge);
+            } else if (record.fact() instanceof SourceEvidence evidence) {
+                add(evidenceByOwner, evidence.ownerId(), record);
+            } else if (record.fact() instanceof ModelDiagnostic diagnostic) {
+                diagnosticCounts.merge(diagnostic.code(), 1, Integer::sum);
+                if (diagnostics.size() < budget.limit(ResourceLimit.DIAGNOSTICS)) {
+                    diagnostics.add(diagnostic);
+                }
+            } else if (record.fact() instanceof Decision decision) {
+                add(decisions, new Link(decision.subjectId(), decision.predicate()), decision);
+            }
+            for (Dependency dependency : record.basis().dependencies()) {
+                add(dependents, new Input(dependency.id(), dependency.dimension()), record);
+            }
+        }
+        check.run();
+    }
+
+    private static <K, V> void add(Map<K, List<V>> index, K key, V value) {
+        index.computeIfAbsent(key, ignored -> new ArrayList<>(1)).add(value);
+    }
+
+    public ModelVersion version() {
+        return version;
+    }
+
+    /**
+     * 按本图逻辑身份查找，不存在时返回 null
+     */
+    public SemanticRecord get(String id) {
+        return records.get(id);
+    }
+
+    public List<SemanticRecord> records(RecordType type) {
+        return List.copyOf(types.getOrDefault(type, List.of()));
+    }
+
+    /**
+     * 按任务展示额度返回稳定顺序的诊断，完整记录仍参与修订和索引
+     */
+    public List<ModelDiagnostic> diagnostics() {
+        return List.copyOf(diagnostics);
+    }
+
+    public Map<TaskCode, Integer> diagnosticCounts() {
+        return Map.copyOf(diagnosticCounts);
+    }
+
+    /**
+     * 查询在声明、调用点或其他事实本身定位的直接证据，与推导实际使用的来源分开
+     */
+    public List<SemanticRecord> evidenceFor(String ownerId) {
+        return List.copyOf(evidenceByOwner.getOrDefault(ownerId, List.of()));
+    }
+
+    public List<Relation> outgoing(String id, RelationKind kind) {
+        return List.copyOf(outgoing.getOrDefault(new Link(id, kind), List.of()));
+    }
+
+    public List<Relation> incoming(String id, RelationKind kind) {
+        return List.copyOf(incoming.getOrDefault(new Link(id, kind), List.of()));
+    }
+
+    /**
+     * 无边时依然能获取未解引用和排除理由
+     */
+    public List<Decision> decisions(String subjectId, RelationKind predicate) {
+        return List.copyOf(decisions.getOrDefault(new Link(subjectId, predicate), List.of()));
+    }
+
+    /**
+     * 只返回实际使用指定维度的直接依赖者，不进行增量重算
+     */
+    public List<SemanticRecord> dependents(String id, Dimension dimension) {
+        return List.copyOf(dependents.getOrDefault(new Input(id, dimension), List.of()));
+    }
+
+    /**
+     * 沿依据维度迭代回查直接来源，共享子图只访问一次，不沿普通业务关系展开
+     */
+    public List<SemanticRecord> sources(String id) {
+        if (!records.containsKey(id)) {
+            return List.of();
+        }
+        Set<String> visited = new HashSet<>();
+        Map<String, SemanticRecord> sources = new TreeMap<>();
+        ArrayDeque<String> pending = new ArrayDeque<>();
+        pending.add(id);
+        visited.add(id);
+        while (!pending.isEmpty()) {
+            GraphBuilder.checkInterrupted();
+            SemanticRecord record = records.get(pending.remove());
+            if (record.fact().type() == SOURCE_EVIDENCE) {
+                sources.put(record.id(), record);
+            }
+            for (String source : record.basis().evidence()) {
+                sources.put(source, records.get(source));
+            }
+            for (Dependency dependency : record.basis().dependencies()) {
+                if (dependency.dimension() == BASIS && visited.add(dependency.id())) {
+                    pending.add(dependency.id());
+                }
+            }
+        }
+        return List.copyOf(sources.values());
+    }
+}
