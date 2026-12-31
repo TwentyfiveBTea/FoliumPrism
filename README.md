@@ -26,7 +26,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ## 模块与验证范围
 
-- `prism-analysis-core` 负责工作区授权、文件发现和任务编排，并提供 Java 自检入口，启动独立 JVM 并校验结果。
+- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算和任务编排，并提供 Java 自检入口，启动独立 JVM 并校验结果。
 - `prism-analysis-worker` 用 JDT 解析内置样例，只接受固定的自检请求。
 - `prism-analysis-cli` 通过 picocli 调用 Core，组装 `target/probe/lib/` 和 `target/probe/worker/lib/` 两组原始 JAR。自检时请保留两者的相对位置，只运行自己构建的受信产物。
 
@@ -92,6 +92,24 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 ./mvnw -B -ntp -pl prism-analysis-core '-Dtest=WorkspaceDiscoveryTest,Discovery*Test,E01DiscoveryTest,WorkspaceRequestTest,WorkspaceYamlTest,OutputPlanTest,NativeDirectoryTest,WindowsDirectoryTest' test
 ```
 
+### 固定输入与身份
+
+步骤 05 在 Core 内把一次文件发现变成可复核的输入清单。相同登记下，交换项目参数、文件枚举顺序或暂存位置，输入标识保持一致。改动源码或人工服务绑定会改变输入标识。单独扫描不建档。
+
+- [会话登记](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/WorkspaceRegistry.java)按主体、状态根和完整根集合核对物理身份。目录替换会被拒绝，迁移必须重新授权并明确指定原仓库键。登记只在当前会话内有效。
+- [读取与复核](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)在宿主共享许可内检查已发现的文件版本，建立任务私有只读副本，再比对原始字节和选中范围。撤权、取消或混用版本时不交付。只有独立可用的部分能以 `PARTIAL` 返回。
+- [输入清单](prism-analysis-core/src/main/java/io/foliumprism/workspace/input/InputManifest.java)记录逻辑仓库、源根、相对路径、指纹、版本与绑定。Java 按原始字节计算摘要，证据位置保留 BOM 和 CRLF。配置只允许公开投影，缺少受限提取结果时标为 `UNAVAILABLE`，不返回配置原文摘要和长度。F01 的公开投影由测试明确提供，正式配置提取留到步骤 08。
+- [Git 状态](prism-analysis-core/src/main/java/io/foliumprism/workspace/git/GitState.java)需宿主对相应根显式批准 `gitMetadataRoots`。只读本仓的 HEAD、本地松散分支、松散提交与树对象和 v2 索引，比较选中范围的变更，不执行 Git。核实没有 `.git` 才标为 `DIRECTORY`。未授权时不探测，无法核实、遇到打包对象或不支持的布局时标为 `UNKNOWN`，不推断工作树干净。
+- [稳定标识](prism-analysis-core/src/main/java/io/foliumprism/identity/StableIds.java)分别计算范围、输入、分析配置、逻辑对象及修订标识。修订分开记录语义、证据位置和判定依据的变化。
+
+受信宿主通过 `TaskCoordinator.startInput` 提交分析预检计划和会话登记，使用返回的工作区与任务号查询 `inputResult`。受理时固定范围基准，完成时复核代次。这个阶段不推进有效版本、不封存分析快照，也不产生交付包。正式入口仍先检查 Worker 隔离，当前仅在测试中使用虚构仓库。
+
+在仓库根目录执行步骤 05 专项测试。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=CanonicalJsonTest,StableIdsTest,RevisionTest,WorkspaceRegistryTest,ObservedReadTest,SourceTextTest,FileFingerprintTest,GitStateTest,GitInputTest,E01InputTest,InputConsistencyTest,InputTaskTest,TaskCoordinatorTest,TaskControlTest' test
+```
+
 ### Core 包结构
 
 以 [`io.foliumprism`](prism-analysis-core/src/main/java/io/foliumprism) 为根包，按功能域组织代码。异常和枚举分别放在所属功能域的 `exception` 和 `enums` 子包。
@@ -105,14 +123,17 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 | `execution` | 宿主共享额度、任务线程、定时器与 Worker 自检通信 | `ExecutionResources`、`ProbeProcess` |
 | `execution.policy` | 受信宿主的并发与关闭策略 | `ExecutionPolicy` |
 | `execution.enums` | Worker 输入类别 | `WorkerInput` |
+| `identity` | 规范 JSON、逻辑身份、范围、配置与修订摘要 | `CanonicalJson`、`StableIds` |
 | `workspace.configuration` | 路径和外置描述的归一化、仓库选择 | `WorkspaceRequest`、`WorkspaceDescription`、`Repository`、`WorkspaceYaml` |
-| `workspace.access` | 核对授权、输出隔离、句柄枚举和只读访问 | `DiscoveryPlan`、`WorkspaceDiscovery`、`DiscoveryWalk`、`OutputPlan`、`WorkspaceAccess`、`SecureFileAccess` |
+| `workspace.access` | 授权和输出预检、只读发现、会话登记及输入复核 | `DiscoveryPlan`、`WorkspaceDiscovery`、`OutputPlan`、`WorkspaceAccess`、`SecureFileAccess`、`WorkspaceRegistry`、`InputPlan`、`InputFreeze` |
+| `workspace.input` | 输入清单、文件指纹和位置验证 | `InputManifest`、`FileFingerprint`、`SourceText` |
+| `workspace.git` | 受控的仓库版本与变更核验 | `GitState`、`GitInspection` |
 | `workspace.discovery` | 文件清单、覆盖缺口、统计和发现预算 | `DiscoveryInventory`、`DiscoveryResult` |
 | `workspace.platform.macos` | 用 macOS 文件描述符逐段打开路径、核对身份和权限 | `MacOsSecureFileAccess`、`DarwinHandle`、`DarwinNative`、`DarwinConstants` |
 | `workspace.platform.windows` | 校验 Windows 路径、NTFS 句柄和目录权限 | `WindowsSecureFileAccess`、`WindowsHandle`、`WindowsNative`、`WindowsNtConstants`、`WindowsPath`、`WindowsPermissions` |
 | `workspace.policy` | 限定发现授权、识别敏感字段并限制披露 | `DiscoveryPolicy`、`DisclosurePolicy` |
 | `workspace.exception` | 传递工作区访问异常 | `WorkspaceException` |
-| `workspace.enums` | 标识纳入依据、跳过与拒绝原因 | `Inclusion`、`DiscoveryReason`、`WorkspaceRejectionReason` |
+| `workspace.enums` | 标识纳入依据、跳过与拒绝原因、指纹与投影状态 | `Inclusion`、`DiscoveryReason`、`WorkspaceRejectionReason`、`FingerprintKind`、`ProjectionState` |
 
 ## 工作区访问边界
 
