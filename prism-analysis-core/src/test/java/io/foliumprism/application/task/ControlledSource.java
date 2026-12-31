@@ -9,7 +9,7 @@ import java.util.UUID;
 /**
  * 用可控的工作单元测试编排，不启动解析器或访问外部仓库
  */
-class ControlledSource implements TaskSource {
+public class ControlledSource implements TaskSource {
 
     volatile Revision revision = new Revision(UUID.randomUUID(), UUID.randomUUID());
     final UUID module = UUID.randomUUID();
