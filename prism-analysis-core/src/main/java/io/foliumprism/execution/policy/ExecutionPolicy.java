@@ -4,7 +4,7 @@ import static io.foliumprism.api.task.enums.ResourceLimit.CLEANUP_MILLIS;
 
 /**
  * 单个受信宿主的不可变执行策略。初始化时只允许收紧已经核定的上限
- * 当前发现与处理共用一路许可，正式进程接入时另行核验进程额度
+ * 当前发现与读取共用一路许可，预检和模块交付共用独立的单进程额度
  *
  * @param maxInFlight 宿主在途分析任务上限，含排队、校验和回收
  * @param maxPerWorkspace 单工作区上限，不能超过宿主上限

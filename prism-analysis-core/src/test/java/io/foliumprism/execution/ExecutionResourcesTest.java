@@ -34,6 +34,73 @@ class ExecutionResourcesTest {
     private final UUID workspace = UUID.randomUUID();
     private final AnalysisRequest request = new AnalysisRequest(workspace, UUID.randomUUID(), TaskBudget.defaults());
 
+    @Test
+    void reservesBeforeStartingThreadsAndConsumesOnlyOnce() {
+        List<Thread> threads = new ArrayList<>();
+        ThreadFactory factory = work -> {
+            Thread thread = Thread.ofVirtual().unstarted(work);
+            threads.add(thread);
+            return thread;
+        };
+        ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
+        ExecutionPolicy policy = new ExecutionPolicy(1, 1, 1, 1_000);
+        ExecutionResources resources = new ExecutionResources(policy, factory, timer);
+        long before = System.nanoTime();
+        try (resources; ExecutionResources.Reservation pending = resources.reserveAdmission(workspace)) {
+            assertNotNull(pending);
+            assertTrue(pending.startedNanos() - before >= 0);
+            assertTrue(System.nanoTime() - pending.startedNanos() >= 0);
+            assertEquals(1, resources.inFlight());
+            assertNull(resources.reserveAdmission(UUID.randomUUID()));
+            assertNull(resources.tryAdmit(UUID.randomUUID(), UUID.randomUUID(), () -> {}, () -> {}, () -> {}));
+            assertEquals(0, timer.getPoolSize());
+            assertTrue(threads.isEmpty());
+            ExecutionResources.Lease lease = resources.tryAdmit(workspace, UUID.randomUUID(),
+                    () -> {}, () -> {}, () -> {}, pending);
+            assertNotNull(lease);
+            pending.close();
+            assertEquals(1, resources.inFlight());
+            assertEquals(1, threads.size());
+            lease.rollback();
+            assertEquals(0, resources.inFlight());
+            assertThrows(IllegalStateException.class, () -> resources.tryAdmit(workspace, UUID.randomUUID(),
+                    () -> {}, () -> {}, () -> {}, pending));
+        }
+        assertThrows(RejectedExecutionException.class, () -> resources.reserveAdmission(workspace));
+    }
+
+    @Test
+    void checksFinalWorkspaceAtConversionAndRollsBackRejectedPreflight() {
+        ExecutionPolicy policy = new ExecutionPolicy(2, 1, 1, 1_000);
+        UUID registered = UUID.randomUUID();
+        try (ExecutionResources resources = new ExecutionResources(policy);
+             ExecutionResources other = new ExecutionResources(policy)) {
+            try (ExecutionResources.Reservation requested = resources.reserveAdmission(workspace);
+                 ExecutionResources.Reservation occupied = resources.reserveAdmission(registered)) {
+                assertNotNull(requested);
+                assertNotNull(occupied);
+                assertNull(resources.tryAdmit(registered, UUID.randomUUID(), () -> {}, () -> {}, () -> {}, requested));
+                assertThrows(IllegalStateException.class, () -> other.tryAdmit(workspace, UUID.randomUUID(),
+                        () -> {}, () -> {}, () -> {}, requested));
+                assertEquals(2, resources.inFlight());
+            }
+            assertEquals(0, resources.inFlight());
+            try (ExecutionResources.Reservation requested = resources.reserveAdmission(workspace)) {
+                assertNull(resources.reserveAdmission(workspace));
+                ExecutionResources.Lease lease = resources.tryAdmit(registered, UUID.randomUUID(),
+                        () -> {}, () -> {}, () -> {}, requested);
+                assertNotNull(lease);
+                assertNull(resources.reserveAdmission(registered));
+                try (ExecutionResources.Reservation next = resources.reserveAdmission(workspace)) {
+                    assertNotNull(next);
+                    assertEquals(2, resources.inFlight());
+                }
+                lease.rollback();
+            }
+            assertEquals(0, resources.inFlight());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"create", "schedule", "start"})
     void admissionFailureRollsBackSlotAndAlarmBeforeRetry(String fault) throws Exception {

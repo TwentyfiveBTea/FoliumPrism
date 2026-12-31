@@ -3,6 +3,7 @@ package io.foliumprism.execution;
 import io.foliumprism.execution.policy.ExecutionPolicy;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -27,14 +28,26 @@ public final class ExecutionResources implements AutoCloseable {
     private static final ThreadFactory COMMUNICATION = Thread.ofVirtual()
             .inheritInheritableThreadLocals(false).name("prism-probe-io-", 1).factory();
 
+    /**
+     * JDK 21 的进程管道可能在持有内部监视器时阻塞。正式进程限一个，分别用一条短期
+     * 平台线程处理双向协议和错误流，避免占满宿主虚拟线程的载体而无法执行取消
+     */
+    private static final ThreadFactory WORKER_IO = Thread.ofPlatform().daemon()
+            .inheritInheritableThreadLocals(false).name("prism-worker-io-", 1).factory();
+
     private final ExecutionPolicy policy;
     private final ThreadFactory threads;
     private final ScheduledThreadPoolExecutor timer;
     private final Semaphore processing;
     private final Map<UUID, Lease> active = new HashMap<>();
+    private final List<Reservation> reservations = new ArrayList<>();
     private long reservedMemory;
     private long reservedTemp;
     private volatile boolean closed;
+    private WorkerProcess worker;
+    private Thread workerOwner;
+    private Reservation workerReservation;
+    private boolean retiring;
 
     /**
      * 使用独立的守护定时线程，任务使用默认调度器上的虚拟线程
@@ -57,11 +70,112 @@ public final class ExecutionResources implements AutoCloseable {
         return COMMUNICATION.newThread(work);
     }
 
+    static Thread workerThread(Runnable work) {
+        return WORKER_IO.newThread(work);
+    }
+
+    /**
+     * 预检和正式处理竞争同一个进程名额，不占用或借用扫描许可
+     */
+    synchronized boolean claimWorker(WorkerProcess candidate) {
+        if (closed || hasWorker()) {
+            return false;
+        }
+        worker = candidate;
+        workerOwner = Thread.currentThread();
+        workerReservation = reservations.reversed().stream()
+                .filter(item -> !item.released && item.owner == workerOwner)
+                .findFirst().orElse(null);
+        retiring = false;
+        return true;
+    }
+
+    synchronized void retireWorker() {
+        retiring = true;
+        hasWorker();
+    }
+
+    /**
+     * 回收超时后保留占用，直到核实迟退出的进程和通信线程均已停止
+     */
+    private synchronized boolean hasWorker() {
+        if (worker != null && retiring && worker.exited()) {
+            worker = null;
+            workerOwner = null;
+            workerReservation = null;
+        }
+        return worker != null;
+    }
+
+    /**
+     * 当次预检在申请线程内同步执行，先占用在途额度，不创建任务号、线程或定时器
+     * 满额返回 null，关闭后拒绝预留。收到的凭据必须由申请方在预检结束时关闭
+     */
+    public synchronized Reservation reserveAdmission(UUID workspace) {
+        if (closed) {
+            throw new RejectedExecutionException();
+        }
+        Objects.requireNonNull(workspace);
+        reap();
+        if (full(workspace, null)) {
+            return null;
+        }
+        Reservation reservation = new Reservation(workspace);
+        reservations.add(reservation);
+        return reservation;
+    }
+
+    /**
+     * 一次预检的容量凭据。兑换为正式任务后关闭不会归还任务占用
+     */
+    public final class Reservation implements AutoCloseable {
+
+        private final UUID workspace;
+        private final Thread owner = Thread.currentThread();
+        private final long startedNanos = System.nanoTime();
+        private boolean released;
+
+        private Reservation(UUID workspace) {
+            this.workspace = workspace;
+        }
+
+        /**
+         * 任务总时间从预检预留时开始累计，时钟与 System.nanoTime 相同
+         */
+        public long startedNanos() {
+            return startedNanos;
+        }
+
+        @Override
+        public void close() {
+            synchronized (ExecutionResources.this) {
+                released = true;
+                reap();
+            }
+        }
+    }
+
+    private boolean full(UUID workspace, Reservation replacing) {
+        int count = active.size() + reservations.size() - (replacing == null ? 0 : 1);
+        long local = active.values().stream().filter(lease -> lease.workspace.equals(workspace)).count()
+                + reservations.stream().filter(item -> item != replacing && item.workspace.equals(workspace)).count();
+        return count >= policy.maxInFlight() || local >= policy.maxPerWorkspace();
+    }
+
     /**
      * 同时检查两级额度，满额返回 null，关闭后拒绝登记。回调只负责取消及标记回收超时
      * 调用方持任务锁至启动或回滚，以便关闭与登记互斥
      */
-    public synchronized Lease tryAdmit(UUID workspace, UUID id, Runnable work, Runnable cancel, Runnable expired) {
+    public Lease tryAdmit(UUID workspace, UUID id, Runnable work, Runnable cancel, Runnable expired) {
+        return tryAdmit(workspace, id, work, cancel, expired, null);
+    }
+
+    /**
+     * 在同一锁内核对登记后的工作区容量并兑换预检凭据，未预留的任务传 null
+     * 拒绝跨宿主、重复使用或尚未结束受限进程的预留。失败时申请方仍须关闭原凭据
+     */
+    public synchronized Lease tryAdmit(UUID workspace, UUID id, Runnable work, Runnable cancel, Runnable expired,
+                                       Reservation reservation) {
         if (closed) {
             throw new RejectedExecutionException();
         }
@@ -70,8 +184,11 @@ public final class ExecutionResources implements AutoCloseable {
         Objects.requireNonNull(cancel);
         Objects.requireNonNull(expired);
         reap();
-        long local = active.values().stream().filter(lease -> lease.workspace.equals(workspace)).count();
-        if (active.size() >= policy.maxInFlight() || local >= policy.maxPerWorkspace()) {
+        if (reservation != null && (!reservations.contains(reservation) || reservation.released
+                || reservation == workerReservation)) {
+            throw new IllegalStateException("预检凭据不可用");
+        }
+        if (full(workspace, reservation)) {
             return null;
         }
         // 先确保定时线程可启动，避免首次调度在任务入队后才因创建线程失败而丢失取消句柄
@@ -84,23 +201,29 @@ public final class ExecutionResources implements AutoCloseable {
         if (active.putIfAbsent(id, lease) != null) {
             throw new IllegalStateException("重复登记任务");
         }
+        if (reservation != null) {
+            reservations.remove(reservation);
+        }
         return lease;
     }
 
     /**
-     * 返回包含等待及未退出工作在内的宿主占用
+     * 返回包含预检、等待及未退出工作在内的宿主占用
      */
     public synchronized int inFlight() {
         reap();
-        return active.size();
+        return active.size() + reservations.size();
     }
 
     /**
      * 退出回调仍在线程内执行。按需核对实际终止状态，避免为每个任务再创建一个等待线程
      */
     private void reap() {
+        // 回收超时的通信线程仍可能持有冻结字节，必须连同所属任务或预检一起保留额度
+        hasWorker();
+        reservations.removeIf(item -> item.released && item != workerReservation);
         active.values().removeIf(lease -> {
-            if (!lease.started || lease.thread.isAlive()) {
+            if (!lease.started || lease.thread.isAlive() || lease.thread == workerOwner) {
                 return false;
             }
             reservedMemory -= lease.memory;
@@ -144,7 +267,7 @@ public final class ExecutionResources implements AutoCloseable {
      * 关闭后仍可检查残留工作和定时线程的退出情况
      */
     public synchronized boolean isTerminated() {
-        return closed && inFlight() == 0 && timer.isTerminated();
+        return closed && inFlight() == 0 && !hasWorker() && timer.isTerminated();
     }
 
     /**
@@ -283,6 +406,9 @@ public final class ExecutionResources implements AutoCloseable {
         }
         try {
             timer.awaitTermination(until - System.nanoTime(), TimeUnit.NANOSECONDS);
+            while (hasWorker() && until - System.nanoTime() > 0) {
+                WorkerProcess.pause(until);
+            }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } finally {
