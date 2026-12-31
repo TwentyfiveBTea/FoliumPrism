@@ -15,7 +15,7 @@ public final class DiscoveryPlan {
     @FunctionalInterface
     interface Preflight {
 
-        WorkspaceDiscovery prepare() throws WorkspaceException;
+        WorkspaceDiscovery prepare(Runnable check) throws WorkspaceException;
     }
 
     private final AnalysisRequest task;
@@ -30,7 +30,8 @@ public final class DiscoveryPlan {
      * 临时扫描无需状态或产物目录
      */
     public static DiscoveryPlan forScan(AnalysisRequest task, WorkspaceRequest request, DiscoveryPolicy policy) {
-        return new DiscoveryPlan(task, () -> WorkspaceDiscovery.preflight(request, policy, task.budget(), null));
+        return new DiscoveryPlan(task, check -> WorkspaceDiscovery.preflight(request, policy, task.budget(),
+                null, check));
     }
 
     /**
@@ -39,7 +40,8 @@ public final class DiscoveryPlan {
     public static DiscoveryPlan forAnalysis(AnalysisRequest task, WorkspaceRequest request, DiscoveryPolicy policy,
                                             OutputPlan output) {
         Objects.requireNonNull(output);
-        return new DiscoveryPlan(task, () -> WorkspaceDiscovery.preflight(request, policy, task.budget(), output));
+        return new DiscoveryPlan(task, check -> WorkspaceDiscovery.preflight(request, policy, task.budget(),
+                output, check));
     }
 
     public AnalysisRequest task() {
@@ -50,6 +52,13 @@ public final class DiscoveryPlan {
      * 仅在宿主核实当前授权后执行，受理时还须复核相同的授权及修订
      */
     public WorkspaceDiscovery prepare() throws WorkspaceException {
-        return preflight.prepare();
+        return prepare(() -> {});
+    }
+
+    /**
+     * 在外置描述和项目根的实际访问边界复核宿主当前授权
+     */
+    public WorkspaceDiscovery prepare(Runnable check) throws WorkspaceException {
+        return preflight.prepare(check);
     }
 }
