@@ -14,10 +14,12 @@ import io.foliumprism.workspace.exception.WorkspaceException;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.DIRECTORY_DEPTH;
 import static io.foliumprism.workspace.enums.DiscoveryReason.*;
@@ -32,13 +34,18 @@ final class DiscoveryWalk {
     private final SecureFileAccess files;
     private final DiscoveryInventory inventory;
     private final long depth;
-    private final Map<Identity, File> included = new LinkedHashMap<>();
+    private final Map<File, Entry> included = new LinkedHashMap<>();
+    private final Set<Identity> identities = new HashSet<>();
     private Source source;
 
     DiscoveryWalk(SecureFileAccess files, DiscoveryInventory inventory, TaskBudget budget) {
         this.files = files;
         this.inventory = inventory;
         this.depth = budget.limit(DIRECTORY_DEPTH);
+    }
+
+    Map<File, Entry> entries() {
+        return included;
     }
 
     void scan(Source selected) throws WorkspaceException {
@@ -137,14 +144,14 @@ final class DiscoveryWalk {
         source = selected;
         inventory.check();
         source.root().revalidate(files);
-        for (Map.Entry<Identity, File> observed : included.entrySet()) {
-            File file = observed.getValue();
+        for (Map.Entry<File, Entry> observed : included.entrySet()) {
+            File file = observed.getKey();
             if (file.project().index() != index + 1) {
                 continue;
             }
             inventory.check();
             Entry current = files.lookup(request(Path.of(file.path())));
-            if (current == null || !current.identity().equals(observed.getKey()) || current.size() != file.bytes()) {
+            if (!observed.getValue().equals(current)) {
                 throw new WorkspaceException(CHANGED);
             }
         }
@@ -172,7 +179,7 @@ final class DiscoveryWalk {
 
     private void include(Path path, Inclusion rule, Entry entry) throws WorkspaceException {
         File file = inventory.include(path, rule, entry.size());
-        if (file != null && included.putIfAbsent(entry.identity(), file) != null) {
+        if (file != null && (!identities.add(entry.identity()) || included.putIfAbsent(file, entry) != null)) {
             throw new WorkspaceException(OVERLAPPING_ROOTS);
         }
     }
@@ -195,6 +202,38 @@ final class DiscoveryWalk {
         if (generated && !generatedTree) {
             throw new WorkspaceException(DENIED);
         }
+    }
+
+    /**
+     * 对提交树中本次可能已删除的文件使用相同的筛选规则，不能把无关改动记入工作树状态
+     */
+    static boolean selected(Source source, String path, long depth) {
+        Path relative = Path.of(path);
+        if (relative.getNameCount() - 1 > depth) {
+            return false;
+        }
+        if (source.repository().configFiles().contains(relative)) {
+            return true;
+        }
+        if (!path.endsWith(".java")) {
+            return false;
+        }
+        if (under(relative, source.repository().sourceRoot())) {
+            return true;
+        }
+        return source.generated().stream().anyMatch(root -> under(relative, root));
+    }
+
+    private static boolean under(Path path, Path root) {
+        if (!path.startsWith(root) || path.equals(root)) {
+            return false;
+        }
+        for (Path part : root.relativize(path)) {
+            if (exclusion(part.toString()) != null) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static DiscoveryReason exclusion(String name) {

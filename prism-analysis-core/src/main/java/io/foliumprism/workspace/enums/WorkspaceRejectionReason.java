@@ -76,6 +76,11 @@ public enum WorkspaceRejectionReason {
     LIMIT_EXCEEDED,
 
     /**
+     * 无法为固定输入及其复核预留工作集
+     */
+    RESOURCE_LIMIT,
+
+    /**
      * 获取已打开文件的状态、读取内容或释放系统资源时发生错误
      */
     IO_FAILURE

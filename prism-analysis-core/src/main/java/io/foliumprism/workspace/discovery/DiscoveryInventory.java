@@ -13,8 +13,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.*;
 import static io.foliumprism.workspace.enums.DiscoveryReason.*;
@@ -32,6 +34,7 @@ public final class DiscoveryInventory {
     private final List<File> files = new ArrayList<>();
     private final List<Skipped> skipped = new ArrayList<>();
     private final Map<DiscoveryReason, Integer> counts = new EnumMap<>(DiscoveryReason.class);
+    private final Set<Project> incomplete = new HashSet<>();
     private final TaskBudget budget;
     private final Progress progress;
     private int entries;
@@ -138,7 +141,17 @@ public final class DiscoveryInventory {
         skip(project, path, reason);
     }
 
+    /**
+     * 缺口所属仓库独立于明细上限，防止因截断而误报某仓完整
+     */
+    public Set<Project> incompleteProjects() {
+        return Set.copyOf(incomplete);
+    }
+
     private void skip(Project owner, Path path, DiscoveryReason reason) {
+        if (reason.issue() != null) {
+            incomplete.add(owner);
+        }
         counts.merge(reason, 1, Integer::sum);
         if (skipped.size() < budget.limit(DIAGNOSTICS)) {
             String name = path == null || reason == RESTRICTED ? null : relative(path);
