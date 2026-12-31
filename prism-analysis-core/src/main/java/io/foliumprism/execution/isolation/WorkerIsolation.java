@@ -1,0 +1,185 @@
+package io.foliumprism.execution.isolation;
+
+import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.api.task.enums.TaskCode;
+import io.foliumprism.application.task.exception.TaskException;
+import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.exception.WorkerException;
+import io.foliumprism.execution.platform.macos.MacOsWorker;
+import io.foliumprism.execution.protocol.WorkerProtocol.Module;
+import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
+import io.foliumprism.identity.CanonicalJson;
+import io.foliumprism.workspace.exception.WorkspaceException;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+
+import static io.foliumprism.api.task.enums.ResourceLimit.*;
+import static io.foliumprism.api.task.enums.TaskCode.*;
+import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.ISOLATION_UNAVAILABLE;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+/**
+ * 先核对平台能力与宿主绑定的程序摘要，再以无项目内容的受限进程完成预检
+ * 只有本次握手、输入往返和回收均通过后才能签发会话，重试不能复用历史结果
+ */
+public final class WorkerIsolation {
+
+    @FunctionalInterface
+    interface Runner {
+
+        long execute(String hash, ExecutionResources resources, TaskBudget budget, Module module,
+                     Runnable check, long remainingNanos, long logRemaining) throws IOException, InterruptedException;
+    }
+
+    private final Supplier<WorkerRuntime> current;
+    private final Supplier<String> digest;
+    private final Runner runner;
+
+    WorkerIsolation(Supplier<WorkerRuntime> current, Supplier<String> digest, Runner runner) {
+        this.current = current;
+        this.digest = digest;
+        this.runner = runner;
+    }
+
+    /**
+     * 仅受信宿主提供程序摘要。运行时不能通过环境变量、项目文件或待验应用自行授权
+     */
+    public static WorkerIsolation installed() {
+        return new WorkerIsolation(WorkerRuntime::current, MacOsWorker::installedDigest, MacOsWorker::execute);
+    }
+
+    /**
+     * 仅用于判断是否有可预检的发行物，不能代替受限启动
+     */
+    public boolean hasCandidate() {
+        return current.get().supported() && validDigest(digest.get());
+    }
+
+    private static boolean validDigest(String hash) {
+        return hash != null && hash.matches("[0-9a-f]{40}");
+    }
+
+    /**
+     * 不接收任何项目路径。预检也占用宿主进程许可和本次总时限，每次调用创建独立通道
+     */
+    public Session open(ExecutionResources resources, TaskBudget budget, Runnable authority) throws WorkspaceException {
+        long start = System.nanoTime();
+        authority.run();
+        WorkerRuntime runtime = current.get();
+        if (resources == null || resources.isClosed() || !runtime.supported()) {
+            throw new WorkspaceException(ISOLATION_UNAVAILABLE);
+        }
+        String hash = digest.get();
+        if (!validDigest(hash)) {
+            throw new WorkspaceException(ISOLATION_UNAVAILABLE);
+        }
+        Session session = new Session(runtime, hash, resources, budget, authority, start);
+        // 空白编译单元占一个字节，最小输入预算也可执行正对照
+        ByteBuffer bytes = UTF_8.encode(" ");
+        String probeId = CanonicalJson.hash(List.of("worker-probe", UUID.randomUUID().toString()));
+        Module probe = new Module(UUID.randomUUID(), "module_" + probeId,
+                List.of(new Slot("file_" + probeId, "JAVA", bytes)));
+        try {
+            session.transfer(probe, () -> {});
+        } catch (TaskException failure) {
+            switch (failure.code()) {
+                case DENIED, CANCELLED, RESOURCE_LIMIT, TIMEOUT, CLEANUP_TIMEOUT, INPUT_CHANGED -> throw failure;
+                default -> throw new WorkspaceException(ISOLATION_UNAVAILABLE);
+            }
+        }
+        return session;
+    }
+
+    /**
+     * 会话绑定原始请求的授权复核和宿主执行资源，操作期间不能更换组合或续期
+     */
+    public final class Session {
+
+        private final WorkerRuntime runtime;
+        private final String hash;
+        private final ExecutionResources resources;
+        private final TaskBudget budget;
+        private final Runnable authority;
+        private final long deadline;
+        private volatile TaskCode stopped;
+        private long logBytes;
+
+        private Session(WorkerRuntime runtime, String hash, ExecutionResources resources,
+                        TaskBudget budget, Runnable authority, long start) {
+            this.runtime = runtime;
+            this.hash = hash;
+            this.resources = resources;
+            this.budget = budget;
+            this.authority = authority;
+            deadline = start + TimeUnit.MILLISECONDS.toNanos(budget.limit(TASK_MILLIS));
+        }
+
+        /**
+         * 累计所有已完成进程的错误流字节数，仅返回计量值
+         */
+        public long logBytes() {
+            return logBytes;
+        }
+
+        /**
+         * 每次访问均重查授权及会话环境，长操作另由进程监督线程定期复核
+         */
+        public void check() {
+            authority.run();
+            if (stopped != null) {
+                throw new TaskException(stopped);
+            }
+            if (resources.isClosed() || Thread.currentThread().isInterrupted()) {
+                throw stop(CANCELLED);
+            }
+            if (deadline - System.nanoTime() <= 0) {
+                throw stop(TIMEOUT);
+            }
+            if (!runtime.equals(current.get())) {
+                throw stop(UNSUPPORTED);
+            }
+        }
+
+        private TaskException stop(TaskCode cause) {
+            stopped = cause;
+            return new TaskException(cause);
+        }
+
+        /**
+         * 只交付单个模块。调用方同时复核本次运行号、绑定、取消及模块时限
+         * 监督或交接失败即终止本次会话，重试必须重新预检
+         */
+        public void transfer(Module module, Runnable taskCheck) {
+            Runnable check = () -> {
+                taskCheck.run();
+                check();
+            };
+            try {
+                check.run();
+                long moduleLimit = TimeUnit.MILLISECONDS.toNanos(budget.limit(MODULE_MILLIS));
+                long nanos = Math.min(deadline - System.nanoTime(), moduleLimit);
+                long used = runner.execute(hash, resources, budget, module, check, nanos,
+                        budget.limit(LOG_BYTES) - logBytes);
+                if (!budget.fits(LOG_BYTES, logBytes, used)) {
+                    throw new TaskException(RESOURCE_LIMIT);
+                }
+                logBytes += used;
+                check.run();
+            } catch (TaskException failure) {
+                throw stop(failure.code());
+            } catch (WorkerException failure) {
+                throw stop(failure.code());
+            } catch (IOException | LinkageError failure) {
+                throw stop(UNSUPPORTED);
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                throw stop(CANCELLED);
+            }
+        }
+    }
+}

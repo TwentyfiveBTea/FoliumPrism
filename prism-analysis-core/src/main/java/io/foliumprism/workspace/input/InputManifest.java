@@ -71,6 +71,14 @@ public final class InputManifest {
                 "bindings", bindings), identities);
     }
 
+    /**
+     * 清单与模块槽位使用同一输入类型。生成源码和普通源码都按 Java 字节处理
+     */
+    public static String kind(File file) {
+        return file.inclusion() == JAVA || file.inclusion() == GENERATED_JAVA ? "JAVA"
+                : file.path().endsWith(".properties") ? "PROPERTIES" : "YAML";
+    }
+
     private static final class RepositoryFiles {
 
         private final Project project;
@@ -87,7 +95,7 @@ public final class InputManifest {
                 throw new IllegalArgumentException("文件归属或指纹类型不一致");
             }
             String path = file.path();
-            String kind = source ? "JAVA" : path.endsWith(".properties") ? "PROPERTIES" : "YAML";
+            String kind = kind(file);
             if (files.putIfAbsent(path, Arrays.asList(path, kind, fingerprint.kind().name(),
                     fingerprint.digest(), fingerprint.byteLength())) != null) {
                 throw new IllegalArgumentException("重复文件路径");
