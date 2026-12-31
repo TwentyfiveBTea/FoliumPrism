@@ -242,4 +242,27 @@ class TaskControlTest {
             return super.verify(attempt, files);
         }
     }
+
+    @Test
+    void returningToTheOriginalResultStillInvalidatesAnOlderWriter() throws Exception {
+        Gate gate = new Gate(2);
+        try (TaskCoordinator tasks = new TaskCoordinator(gate)) {
+            TaskReceipt first = tasks.await(workspace, tasks.start(request));
+            UUID slow = tasks.start(request);
+            try {
+                gate.entered.await();
+                gate.result = UUID.randomUUID();
+                TaskReceipt intermediate = tasks.await(workspace, tasks.start(request));
+                assertNotEquals(first.resultId(), intermediate.resultId());
+                gate.result = first.resultId();
+                TaskReceipt restored = tasks.await(workspace, tasks.start(request));
+                assertEquals(first.resultId(), restored.resultId());
+                assertEquals(3, restored.committed().generation());
+            } finally {
+                gate.resume.countDown();
+            }
+            assertEquals(STALE_BASE, tasks.await(workspace, slow).reason());
+            assertEquals(3, tasks.lastSuccess(request).orElseThrow().generation());
+        }
+    }
 }

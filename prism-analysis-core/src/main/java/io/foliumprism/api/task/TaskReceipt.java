@@ -48,7 +48,7 @@ public record TaskReceipt(UUID runId, UUID parentRunId, AnalysisRequest request,
     }
 
     /**
-     * 代次随每次完整提交递增。初始代次为零且没有结果引用
+     * 代次随每次完整提交递增。初始代次为零，未提交或旧授权的结果引用不可见时为 null
      */
     public record Version(long generation, UUID resultId) {}
 }

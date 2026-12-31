@@ -181,12 +181,14 @@ public final class TaskCoordinator implements AutoCloseable {
         return latest != null && latest.grant().equals(revision.grant()) ? latest.version() : null;
     }
 
-    private Version base(AnalysisRequest request, Revision revision) {
+    private Version base(AnalysisRequest request) {
         Scope scope = new Scope(request);
         if (uncertain.contains(scope)) {
             throw new TaskException(COMMIT_UNKNOWN);
         }
-        return Objects.requireNonNullElse(visibleVersion(scope, revision), EMPTY);
+        // 换授权只能隐藏旧引用，不能重置范围代次或改变内部比较基准
+        AuthorizedVersion latest = versions.get(scope);
+        return latest == null ? EMPTY : latest.version();
     }
 
     private UUID submit(AnalysisRequest request, UUID parent, WorkspaceDiscovery discovery, Revision expected) {
@@ -198,7 +200,8 @@ public final class TaskCoordinator implements AutoCloseable {
             checkRevision(expected, revision);
         }
         TaskRun run = new TaskRun(request, parent, revision,
-                discovery == null ? base(request, revision) : EMPTY, discovery != null);
+                discovery == null ? base(request) : EMPTY, discovery != null,
+                visibleVersion(new Scope(request), revision) != null);
         try {
             run.lease = resources.tryAdmit(request.workspaceId(), run.id, () -> execute(run, discovery),
                     () -> stop(run, CANCELLED), () -> cleanupTimeout(run));
@@ -464,12 +467,16 @@ public final class TaskCoordinator implements AutoCloseable {
         }
         run.enter(TaskStage.COMMIT);
         Scope scope = new Scope(run.request);
-        if (!run.base.equals(base(run.request, run.revision))) {
-            throw new TaskException(STALE_BASE);
-        }
+        requireBase(run);
         Version next = new Version(Math.incrementExact(run.base.generation()), result);
         versions.put(scope, new AuthorizedVersion(run.revision.grant(), next));
         run.finish(result, next);
+    }
+
+    private void requireBase(TaskRun run) {
+        if (!run.base.equals(base(run.request))) {
+            throw new TaskException(STALE_BASE);
+        }
     }
 
     private static long remaining(TaskRun run) {

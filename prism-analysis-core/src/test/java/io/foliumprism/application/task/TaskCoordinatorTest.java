@@ -60,6 +60,8 @@ class TaskCoordinatorTest {
             source.result = UUID.randomUUID();
             TaskReceipt next = tasks.await(request.workspaceId(), tasks.start(request));
             assertNull(next.base().resultId());
+            assertEquals(1, next.base().generation());
+            assertEquals(2, next.committed().generation());
             assertEquals(SUCCEEDED, next.state());
         }
     }

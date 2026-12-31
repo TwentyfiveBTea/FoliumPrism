@@ -40,6 +40,7 @@ final class TaskRun {
     final AnalysisRequest request;
     final TaskSource.Revision revision;
     final Version base;
+    private final Version visibleBase;
     final TaskSource.Attempt attempt;
     final TaskBudget budget;
     final boolean discoveryOnly;
@@ -75,11 +76,13 @@ final class TaskRun {
     private Version committed;
     private UUID resultId;
 
-    TaskRun(AnalysisRequest request, UUID parent, TaskSource.Revision revision, Version base, boolean discoveryOnly) {
+    TaskRun(AnalysisRequest request, UUID parent, TaskSource.Revision revision, Version base, boolean discoveryOnly,
+            boolean showReference) {
         this.request = request;
         this.parent = parent;
         this.revision = revision;
         this.base = base;
+        this.visibleBase = showReference ? base : new Version(base.generation(), null);
         this.discoveryOnly = discoveryOnly;
         this.attempt = new TaskSource.Attempt(id, request, revision);
         this.budget = request.budget();
@@ -259,7 +262,7 @@ final class TaskRun {
         TaskReceipt.Progress progress = new TaskReceipt.Progress(total, succeeded, failed, skipped,
                 pending, inputBytes, logBytes, elapsed, enumerated, discovered);
         return new TaskReceipt(id, parent, request, state, stage, createdAt, startedAt, endedAt, progress,
-                reason, diagnostics, counts, truncated, retryable(), base, committed, resultId,
+                reason, diagnostics, counts, truncated, retryable(), visibleBase, committed, resultId,
                 resultId == null ? List.of() : accepted);
     }
 }
