@@ -16,6 +16,11 @@ public enum TaskStage {
     DISCOVERY,
 
     /**
+     * 固定输入字节并复核工作区、仓库版本和文件身份
+     */
+    FREEZE,
+
+    /**
      * 受控处理输入
      */
     PARSE,

@@ -16,6 +16,7 @@ import io.foliumprism.application.task.enums.InputKind;
 import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.workspace.discovery.DiscoveryResult;
+import io.foliumprism.workspace.input.InputManifest;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -43,7 +44,7 @@ final class TaskRun {
     private final Version visibleBase;
     final TaskSource.Attempt attempt;
     final TaskBudget budget;
-    final boolean discoveryOnly;
+    final boolean inventoryOnly;
     final long createdNanos = System.nanoTime();
     final Map<UUID, Long> moduleNanos = new HashMap<>();
     final List<UUID> accepted = new ArrayList<>();
@@ -65,6 +66,7 @@ final class TaskRun {
     int enumerated;
     int discovered;
     DiscoveryResult inventory;
+    InputManifest manifest;
     private long inputBytes;
     private long logBytes;
     private int failed;
@@ -76,14 +78,14 @@ final class TaskRun {
     private Version committed;
     private UUID resultId;
 
-    TaskRun(AnalysisRequest request, UUID parent, TaskSource.Revision revision, Version base, boolean discoveryOnly,
+    TaskRun(AnalysisRequest request, UUID parent, TaskSource.Revision revision, Version base, boolean inventoryOnly,
             boolean showReference) {
         this.request = request;
         this.parent = parent;
         this.revision = revision;
         this.base = base;
         this.visibleBase = showReference ? base : new Version(base.generation(), null);
-        this.discoveryOnly = discoveryOnly;
+        this.inventoryOnly = inventoryOnly;
         this.attempt = new TaskSource.Attempt(id, request, revision);
         this.budget = request.budget();
     }
@@ -96,6 +98,13 @@ final class TaskRun {
             stageNanos.put(stage, System.nanoTime() - stageStarted);
         }
         state = next;
+    }
+
+    void reading(long bytes) {
+        if (stage == TaskStage.DISCOVERY) {
+            enter(TaskStage.FREEZE);
+        }
+        inputBytes = bytes;
     }
 
     void enter(TaskStage next) {
@@ -249,7 +258,7 @@ final class TaskRun {
     }
 
     boolean retryable() {
-        return !discoveryOnly && (state == PARTIAL || reason != null && reason.retryable());
+        return !inventoryOnly && (state == PARTIAL || reason != null && reason.retryable());
     }
 
     TaskReceipt receipt() {

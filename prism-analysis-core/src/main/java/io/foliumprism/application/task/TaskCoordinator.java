@@ -13,10 +13,12 @@ import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.workspace.access.DiscoveryPlan;
+import io.foliumprism.workspace.access.InputPlan;
 import io.foliumprism.workspace.access.WorkspaceDiscovery;
-import io.foliumprism.workspace.discovery.DiscoveryInventory;
+import io.foliumprism.workspace.access.WorkspaceRegistry;
 import io.foliumprism.workspace.discovery.DiscoveryResult;
 import io.foliumprism.workspace.exception.WorkspaceException;
+import io.foliumprism.workspace.input.InputManifest;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -83,7 +85,7 @@ public final class TaskCoordinator implements AutoCloseable {
      * 预检通过后返回独立任务号，拒绝时不登记任务
      */
     public synchronized UUID start(AnalysisRequest request) {
-        return submit(request, null, null, null);
+        return submit(request, null, null, null, null);
     }
 
     /**
@@ -92,17 +94,47 @@ public final class TaskCoordinator implements AutoCloseable {
      */
     public UUID startDiscovery(DiscoveryPlan plan) throws WorkspaceException {
         AnalysisRequest request = plan.task();
-        Revision revision;
+        Revision revision = preflight(request);
+        WorkspaceDiscovery discovery = plan.prepare(() -> checkRevision(revision, preflight(request)));
         synchronized (this) {
-            if (closed || resources.isClosed()) {
-                throw new TaskException(INVALID_STATE);
-            }
-            revision = authorize(request);
+            return submit(request, null, discovery, null, revision);
         }
-        WorkspaceDiscovery discovery = plan.prepare();
+    }
+
+    private synchronized Revision preflight(AnalysisRequest request) {
+        if (closed || resources.isClosed()) {
+            throw new TaskException(INVALID_STATE);
+        }
+        return authorize(request);
+    }
+
+    /**
+     * 正式登记后使用的会话请求和本次运行号，调用者用该工作区查询回执
+     */
+    public record InputTask(UUID id, AnalysisRequest request) {}
+
+    /**
+     * 先按原意图鉴权并核验根，再按已登记范围复核同一授权和输入代次
+     * 在排队前记录生效基准，固定输入不会推进该基准
+     */
+    public InputTask startInput(DiscoveryPlan plan, WorkspaceRegistry registry) throws WorkspaceException {
+        Revision revision = preflight(plan.task());
+        Runnable check = () -> checkRevision(revision, preflight(plan.task()));
+        WorkspaceDiscovery workspace = plan.prepare(check);
+        InputPlan input = workspace.register(registry, check);
         synchronized (this) {
-            return submit(request, null, discovery, revision);
+            checkRevision(revision, authorize(plan.task()));
+            input.checkBinding();
+            UUID id = submit(input.task(), null, null, input, revision);
+            return new InputTask(id, input.task());
         }
+    }
+
+    /**
+     * 只交付已核验的输入清单，任务私有字节不进入回执
+     */
+    public synchronized Optional<InputManifest> inputResult(UUID workspace, UUID id) {
+        return Optional.ofNullable(find(workspace, id).manifest);
     }
 
     /**
@@ -120,7 +152,7 @@ public final class TaskCoordinator implements AutoCloseable {
         if (!previous.retryable()) {
             throw new TaskException(INVALID_STATE);
         }
-        return submit(previous.request, previous.id, null, null);
+        return submit(previous.request, previous.id, null, null, null);
     }
 
     /**
@@ -191,7 +223,8 @@ public final class TaskCoordinator implements AutoCloseable {
         return latest == null ? EMPTY : latest.version();
     }
 
-    private UUID submit(AnalysisRequest request, UUID parent, WorkspaceDiscovery discovery, Revision expected) {
+    private UUID submit(AnalysisRequest request, UUID parent, WorkspaceDiscovery discovery,
+                        InputPlan input, Revision expected) {
         if (closed || resources.isClosed()) {
             throw new TaskException(INVALID_STATE);
         }
@@ -200,10 +233,10 @@ public final class TaskCoordinator implements AutoCloseable {
             checkRevision(expected, revision);
         }
         TaskRun run = new TaskRun(request, parent, revision,
-                discovery == null ? base(request) : EMPTY, discovery != null,
+                discovery == null ? base(request) : EMPTY, discovery != null || input != null,
                 visibleVersion(new Scope(request), revision) != null);
         try {
-            run.lease = resources.tryAdmit(request.workspaceId(), run.id, () -> execute(run, discovery),
+            run.lease = resources.tryAdmit(request.workspaceId(), run.id, () -> execute(run, discovery, input),
                     () -> stop(run, CANCELLED), () -> cleanupTimeout(run));
             if (run.lease == null) {
                 throw new TaskException(BUSY);
@@ -273,8 +306,38 @@ public final class TaskCoordinator implements AutoCloseable {
         }
     }
 
-    private DiscoveryInventory.Progress progress(TaskRun run) {
-        return new DiscoveryInventory.Progress() {
+    private InputPlan.Progress progress(TaskRun run) {
+        return new InputPlan.Progress() {
+
+            private final long[] elapsed = new long[REPOSITORIES.maximum() + 1];
+            private int active;
+            private long since;
+
+            /**
+             * 文件拷贝、版本比对和复读累计在同一仓的模块时限内，不按文件重置
+             */
+            @Override
+            public void reading(int project, long bytes) {
+                synchronized (TaskCoordinator.this) {
+                    TaskCoordinator.this.check(run);
+                    run.reading(bytes);
+                    if (active == project) {
+                        return;
+                    }
+                    long now = System.nanoTime();
+                    if (active != 0) {
+                        elapsed[active] += now - since;
+                        if (elapsed[active] >= moduleLimit(run)) {
+                            throw new TaskException(MODULE_TIMEOUT);
+                        }
+                    }
+                    active = project;
+                    since = now;
+                    long left = remaining(run);
+                    long module = project == 0 ? left : moduleLimit(run) - elapsed[project];
+                    schedule(run, Math.min(module, left), module < left ? MODULE_TIMEOUT : TIMEOUT);
+                }
+            }
 
             @Override
             public void check(int enumerated, int included) {
@@ -292,10 +355,10 @@ public final class TaskCoordinator implements AutoCloseable {
         };
     }
 
-    private void execute(TaskRun run, WorkspaceDiscovery discovery) {
+    private void execute(TaskRun run, WorkspaceDiscovery discovery, InputPlan input) {
         TaskCode failure = INTERNAL_ERROR;
         UUID result = null;
-        DiscoveryResult inventory = null;
+        InputPlan.Result prepared = null;
         try {
             if (!run.lease.acquireProcessing(remaining(run))) {
                 throw new TaskException(TIMEOUT);
@@ -305,16 +368,17 @@ public final class TaskCoordinator implements AutoCloseable {
                     check(run);
                     run.begin();
                 }
-                if (discovery == null) {
-                    Plan plan = source.discover(run.attempt);
-                    process(run, plan);
+                if (input != null) {
+                    prepared = input.freeze(progress(run));
+                } else if (discovery != null) {
+                    prepared = new InputPlan.Result(discovery.discover(progress(run)), null);
                 } else {
-                    inventory = discovery.discover(progress(run));
+                    process(run, source.discover(run.attempt));
                 }
             } finally {
                 run.lease.releaseProcessing();
             }
-            if (discovery == null) {
+            if (!run.inventoryOnly) {
                 synchronized (this) {
                     check(run);
                     run.verify();
@@ -336,7 +400,7 @@ public final class TaskCoordinator implements AutoCloseable {
         } finally {
             synchronized (this) {
                 try {
-                    complete(run, result, inventory, failure);
+                    complete(run, result, input, prepared, failure);
                 } finally {
                     release(run);
                     notifyAll();
@@ -348,7 +412,7 @@ public final class TaskCoordinator implements AutoCloseable {
     /**
      * 提交与取消在同一临界区判断，宿主仍须确认线程退出后才能归还额度
      */
-    private void complete(TaskRun run, UUID result, DiscoveryResult inventory, TaskCode failure) {
+    private void complete(TaskRun run, UUID result, InputPlan input, InputPlan.Result prepared, TaskCode failure) {
         if (failure == COMMIT_UNKNOWN) {
             uncertain.add(new Scope(run.request));
         }
@@ -361,12 +425,19 @@ public final class TaskCoordinator implements AutoCloseable {
             run.fail(failure);
         } else {
             try {
-                if (inventory != null) {
+                if (prepared != null) {
                     check(run);
-                    run.finishDiscovery(inventory);
+                    if (input != null) {
+                        input.checkBinding();
+                        requireBase(run);
+                    }
+                    run.finishDiscovery(prepared.inventory());
+                    run.manifest = prepared.manifest();
                 } else {
                     commit(run, result);
                 }
+            } catch (WorkspaceException rejected) {
+                run.fail(classify(rejected));
             } catch (TaskException rejected) {
                 run.fail(rejected.code());
             }
@@ -447,6 +518,7 @@ public final class TaskCoordinator implements AutoCloseable {
             case UNSUPPORTED, ISOLATION_UNAVAILABLE -> UNSUPPORTED;
             case INVALID_INPUT -> INVALID_INPUT;
             case LIMIT_EXCEEDED -> FILE_LIMIT;
+            case RESOURCE_LIMIT -> RESOURCE_LIMIT;
             case CHANGED -> INPUT_CHANGED;
             case IO_FAILURE -> IO_FAILURE;
             default -> DENIED;
