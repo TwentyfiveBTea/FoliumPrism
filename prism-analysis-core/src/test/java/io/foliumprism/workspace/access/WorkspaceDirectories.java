@@ -21,12 +21,21 @@ import java.util.List;
  */
 abstract class WorkspaceDirectories {
 
+    private static final Runtime.Version TEST_JDK = Runtime.Version.parse("21.0.99+9");
+
     @TempDir
     Path directory;
 
     Path input;
     Path scratch;
     Path output;
+
+    /**
+     * 用虚构的补丁版本测试目录操作，生产准入另由真实环境及不支持平台的对照覆盖
+     */
+    static InventoryAdmission.Host inventoryHost() {
+        return new InventoryAdmission.Host("Mac OS X", "26.9.42", "aarch64", TEST_JDK, true, "local-apfs-metadata-v1");
+    }
 
     static boolean hasFileAccess() throws WorkspaceException {
         try {

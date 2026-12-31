@@ -2,6 +2,7 @@ package io.foliumprism.workspace.discovery;
 
 import io.foliumprism.workspace.enums.DiscoveryReason;
 import io.foliumprism.workspace.enums.Inclusion;
+import io.foliumprism.workspace.policy.DisclosurePolicy;
 
 import java.util.Collections;
 import java.util.EnumMap;
@@ -48,6 +49,23 @@ public record DiscoveryResult(List<Project> projects, List<File> files, List<Ski
      * 对不应展示名称的跳过项只给出归属及原因
      */
     public record Skipped(Project project, String path, DiscoveryReason reason) {}
+
+    /**
+     * 对外清单只保留可披露的相对位置和归属。序号与计数保持不变，遮蔽名不能用来回源
+     */
+    public DiscoveryResult disclosed() {
+        List<Project> owners = projects.stream().map(project -> new Project(project.index(),
+                visible(project.repoKey()), visible(project.moduleKey()), visible(project.sourceRoot()))).toList();
+        List<File> included = files.stream().map(file -> new File(owners.get(file.project().index() - 1),
+                visible(file.path()), file.inclusion(), file.bytes())).toList();
+        List<Skipped> excluded = skipped.stream().map(item -> new Skipped(owners.get(item.project().index() - 1),
+                visible(item.path()), item.reason())).toList();
+        return new DiscoveryResult(owners, included, excluded, counts, enumerated, bytes, excludedRepositories);
+    }
+
+    private static String visible(String value) {
+        return value != null && DisclosurePolicy.sensitive(value) ? "***" : value;
+    }
 
     public boolean truncated() {
         return counts.values().stream().mapToInt(Integer::intValue).sum() > skipped.size();
