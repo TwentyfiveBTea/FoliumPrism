@@ -48,6 +48,10 @@ public final class OutputPlan {
         return new OutputPlan(absolute(base, state), absolute(base, scratch), destination, out != null);
     }
 
+    Path stateRoot() {
+        return state;
+    }
+
     private static Path absolute(Path base, Path path) throws WorkspaceException {
         if (path == null || !path.isAbsolute()) {
             throw new WorkspaceException(INVALID_INPUT);
