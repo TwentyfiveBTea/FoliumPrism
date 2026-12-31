@@ -33,6 +33,22 @@ final class WindowsNtConstants {
     static final int FILE_OPEN_REPARSE_POINT = WinNT.FILE_FLAG_OPEN_REPARSE_POINT;
 
     /**
+     * FILE_FULL_DIR_INFO 中名称长度字段的字节偏移，长度值按字节计
+     *
+     * @see <a href="https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_full_dir_info">
+     *     Microsoft winbase.h — FILE_FULL_DIR_INFO.FileNameLength</a>
+     */
+    static final int FILE_NAME_LENGTH_OFFSET = 60;
+
+    /**
+     * FILE_FULL_DIR_INFO 中 UTF-16 名称的字节偏移，名称不要求以空字符结尾
+     *
+     * @see <a href="https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_full_dir_info">
+     *     Microsoft winbase.h — FILE_FULL_DIR_INFO.FileName</a>
+     */
+    static final int FILE_NAME_OFFSET = 68;
+
+    /**
      * Win32 扩展路径前缀，打开盘符根和核对句柄返回的完整路径时使用
      *
      * @see <a href="https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#win32-file-namespaces">

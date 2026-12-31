@@ -3,6 +3,7 @@ package io.foliumprism.workspace.access;
 import io.foliumprism.workspace.exception.WorkspaceException;
 
 import java.nio.ByteBuffer;
+import java.nio.file.FileSystems;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.function.ToLongFunction;
@@ -16,9 +17,55 @@ import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.*;
 public interface SecureFileAccess {
 
     /**
-     * 物理目录身份由平台定义，工作区只比较其值，不解析平台字段
+     * 文件和目录的物理身份由平台定义，工作区只比较其值，不解析平台字段
      */
     interface Identity {}
+
+    /**
+     * 经过访问检查的目录或单链接普通文件。目录大小记为零，文件大小以字节为单位
+     */
+    record Entry(Identity identity, boolean directory, long size) {}
+
+    /**
+     * 由工作区访问包提供的授权根、根身份及非空相对路径
+     */
+    final class Lookup {
+
+        public final Path root;
+        public final Identity expected;
+        public final Path relative;
+
+        Lookup(Path root, Identity expected, Path relative) {
+            this.root = root;
+            this.expected = expected;
+            this.relative = relative;
+        }
+
+        /**
+         * 在首次查询前排除会改变解析基准或越过授权根的路径，避免把非法路径误报为缺失
+         */
+        public void validate() throws WorkspaceException {
+            if (relative.getFileSystem() != FileSystems.getDefault() || relative.getRoot() != null
+                    || relative.toString().isEmpty() || relative.startsWith("..")
+                    || !relative.equals(relative.normalize())) {
+                throw new WorkspaceException(INVALID_PATH);
+            }
+        }
+    }
+
+    /**
+     * 同步处理单个未经筛选的子项名称。抛出异常时立即停止枚举并释放目录资源
+     */
+    @FunctionalInterface
+    interface Visitor {
+
+        /**
+         * 在请求下一项目录数据前检查取消和授权，不执行文件访问
+         */
+        default void check() {}
+
+        void visit(String name) throws WorkspaceException;
+    }
 
     /**
      * 工作区校验过的根目录和访问要求。复验时沿用授权时的要求
@@ -26,11 +73,27 @@ public interface SecureFileAccess {
     final class DirectoryRequest {
 
         public final Path path;
+        /**
+         * 供应用独占的私有可写目录，允许创建文件和子目录
+         */
         public final boolean writable;
+        /**
+         * 最近的现存父目录必须能创建子目录，父目录本身可以非私有
+         */
+        public final boolean createSubdirectory;
 
         DirectoryRequest(Path path, boolean writable) {
+            this(path, writable, writable);
+        }
+
+        private DirectoryRequest(Path path, boolean writable, boolean createSubdirectory) {
             this.path = path;
             this.writable = writable;
+            this.createSubdirectory = createSubdirectory;
+        }
+
+        DirectoryRequest forCreation() {
+            return createSubdirectory ? this : new DirectoryRequest(path, writable, true);
         }
     }
 
@@ -83,6 +146,23 @@ public interface SecureFileAccess {
      * @throws WorkspaceException 路径、权限或文件系统不能满足访问约束
      */
     List<Identity> inspect(DirectoryRequest request) throws WorkspaceException;
+
+    /**
+     * 核验授权根及各级路径，只检查目录或普通文件的元数据
+     *
+     * @return 目标信息，仅在相对路径中有分量确实不存在时返回 {@code null}
+     * @throws WorkspaceException 路径不安全、不可访问或无法复核
+     */
+    Entry lookup(Lookup request) throws WorkspaceException;
+
+    /**
+     * 通过已核实身份的目录句柄逐项交付直接子项名称，排除当前目录和上级目录
+     * 名称本身不代表子项可信，访问子项须单独核验
+     *
+     * @param directory 先前检查得到的目标目录身份
+     * @throws WorkspaceException 目录无法复核、枚举失败或访问者中止
+     */
+    void list(Lookup request, Identity directory, Visitor visitor) throws WorkspaceException;
 
     /**
      * 核验授权根并从同一文件句柄检查、读取和复验普通文件，返回独立的只读副本

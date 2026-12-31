@@ -14,6 +14,14 @@ final class DarwinConstants {
     static final int AT_FDCWD = -2;
 
     /**
+     * 对目录单独检查创建子目录的权限，不要求能创建普通文件
+     *
+     * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/unistd.h">
+     *     Apple sys/unistd.h — _APPEND_OK</a>
+     */
+    static final int APPEND_OK = 1 << 13;
+
+    /**
      * 使用 {@code fstatat} 检查文件状态时，禁止路径中的任何一段经过符号链接
      *
      * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h">

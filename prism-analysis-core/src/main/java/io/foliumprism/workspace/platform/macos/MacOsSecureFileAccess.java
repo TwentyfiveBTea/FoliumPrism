@@ -13,7 +13,19 @@ public final class MacOsSecureFileAccess implements SecureFileAccess {
 
     @Override
     public List<Identity> inspect(DirectoryRequest request) throws WorkspaceException {
-        return DarwinHandle.inspect(request.path, request.writable);
+        return DarwinHandle.inspect(request);
+    }
+
+    @Override
+    public Entry lookup(Lookup request) throws WorkspaceException {
+        request.validate();
+        return DarwinHandle.lookup(request);
+    }
+
+    @Override
+    public void list(Lookup request, Identity directory, Visitor visitor) throws WorkspaceException {
+        request.validate();
+        DarwinHandle.list(request, directory, visitor);
     }
 
     @Override

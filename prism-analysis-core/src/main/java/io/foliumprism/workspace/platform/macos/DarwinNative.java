@@ -6,6 +6,9 @@ import com.sun.jna.Pointer;
 import com.sun.jna.Structure;
 import com.sun.jna.platform.mac.SystemB.Statfs;
 import com.sun.jna.platform.unix.LibCAPI;
+import com.sun.jna.ptr.PointerByReference;
+
+import static com.sun.jna.platform.mac.SystemB.MAXPATHLEN;
 
 /**
  * macOS 文件访问的 JNA 接口与内存布局。首次访问 LIB 时才解析进程中的系统库符号
@@ -17,18 +20,38 @@ final class DarwinNative {
     private DarwinNative() {}
 
     /**
-     * 复用 JNA Platform 的用户和描述符接口，补充按目录打开、状态检查与 ACL 操作
+     * 复用 JNA Platform 的用户和描述符接口，补充按目录打开、目录流、状态检查与 ACL 操作
      */
     interface LibC extends Library, LibCAPI {
 
         int openat(int parent, byte[] name, int flags);
         int fstat(int fd, Stat stat);
         int fstatat(int parent, byte[] name, Stat stat, int flags);
+        Pointer fdopendir(int fd);
+        int readdir_r(Pointer stream, Dirent entry, PointerByReference result);
+        int closedir(Pointer stream);
         long pread(int fd, byte[] buffer, long count, long offset);
         int fstatfs(int fd, Statfs statfs);
         int faccessat(int parent, byte[] name, int mode, int flags);
         Pointer acl_get_fd(int fd);
         int acl_free(Pointer acl);
+    }
+
+    /**
+     * macOS arm64 使用 64 位 inode 的目录项，名称按字节计长
+     *
+     * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/dirent.h">
+     *     Apple sys/dirent.h — __DARWIN_STRUCT_DIRENTRY、__DARWIN_MAXPATHLEN</a>
+     */
+    @Structure.FieldOrder({"inode", "offset", "recordLength", "nameLength", "type", "name"})
+    public static final class Dirent extends Structure {
+
+        public long inode;
+        public long offset;
+        public short recordLength;
+        public short nameLength;
+        public byte type;
+        public byte[] name = new byte[MAXPATHLEN];
     }
 
     /**

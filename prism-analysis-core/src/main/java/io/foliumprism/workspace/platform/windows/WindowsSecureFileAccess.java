@@ -23,53 +23,55 @@ public final class WindowsSecureFileAccess implements SecureFileAccess {
         checkPath(path);
         List<Identity> chain = new ArrayList<>();
         try (WindowsHandle drive = WindowsHandle.drive(path.getRoot())) {
-            inspect(path, 0, request.writable, drive, chain);
+            inspect(request, 0, drive, chain);
             return List.copyOf(chain);
         } catch (LinkageError e) {
             throw new WorkspaceException(UNSUPPORTED);
         }
     }
 
-    private void inspect(Path path, int index, boolean writable, WindowsHandle parent, List<Identity> chain)
+    private void inspect(DirectoryRequest request, int index, WindowsHandle parent, List<Identity> chain)
             throws WorkspaceException {
+        Path path = request.path;
         boolean last = index + 1 == path.getNameCount();
-        try (WindowsHandle directory = parent.directory(path.getName(index), last && writable)) {
+        try (WindowsHandle directory = parent.directory(path.getName(index), last && request.writable,
+                last && request.createSubdirectory)) {
             chain.add(directory.identity());
             if (!last) {
-                inspect(path, index + 1, writable, directory, chain);
+                inspect(request, index + 1, directory, chain);
             }
             directory.verify();
         }
     }
 
     @Override
-    public ByteBuffer read(ReadRequest request) throws WorkspaceException {
-        Path path = request.root.resolve(request.relative);
-        checkPath(path);
-        try (WindowsHandle drive = WindowsHandle.drive(path.getRoot())) {
-            return read(path, request, 0, drive);
-        } catch (LinkageError e) {
-            throw new WorkspaceException(UNSUPPORTED);
-        }
+    public Entry lookup(Lookup request) throws WorkspaceException {
+        request.validate();
+        return access(request.root, request.expected, request.relative, true, WindowsHandle::entry);
     }
 
-    /**
-     * 保持各级目录句柄打开且不共享删除权限。核对授权根后再继续下探，
-     * 文件内容、身份和链接数均通过同一文件句柄读取
-     */
-    private ByteBuffer read(Path path, ReadRequest request, int index, WindowsHandle parent)
+    @Override
+    public void list(Lookup request, Identity directory, Visitor visitor) throws WorkspaceException {
+        request.validate();
+        access(request.root, request.expected, request.relative, false, child -> {
+            child.list(directory, visitor);
+            return null;
+        });
+    }
+
+    @Override
+    public ByteBuffer read(ReadRequest request) throws WorkspaceException {
+        return access(request.root, request.expected, request.relative, false, child -> child.read(request.limit));
+    }
+
+    private <T> T access(Path root, Identity expected, Path relative, boolean optional, WindowsHandle.Operation<T> operation)
             throws WorkspaceException {
-        if (index + 1 == path.getNameCount()) {
-            return parent.read(path.getFileName(), request.limit);
-        }
-        boolean root = index + 1 == request.root.getNameCount();
-        try (WindowsHandle directory = parent.directory(path.getName(index), false)) {
-            if (root && !directory.identity().equals(request.expected)) {
-                throw new WorkspaceException(CHANGED);
-            }
-            ByteBuffer bytes = read(path, request, index + 1, directory);
-            directory.verify();
-            return bytes;
+        Path path = root.resolve(relative);
+        checkPath(path);
+        try (WindowsHandle drive = WindowsHandle.drive(path.getRoot())) {
+            return drive.access(path, root, expected, optional, operation);
+        } catch (LinkageError e) {
+            throw new WorkspaceException(UNSUPPORTED);
         }
     }
 

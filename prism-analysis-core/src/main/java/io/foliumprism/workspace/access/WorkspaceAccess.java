@@ -11,7 +11,9 @@ import io.foliumprism.workspace.policy.DisclosurePolicy;
 import java.nio.ByteBuffer;
 import java.nio.file.FileSystems;
 import java.nio.file.Path;
+import java.text.Normalizer;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Pattern;
 
 import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.*;
@@ -22,8 +24,6 @@ import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.*;
 final class WorkspaceAccess {
 
     private static final int MAX_ROOT_DEPTH = 128;
-
-    private static final int MAX_DIRECTORY_DEPTH = 32;
 
     private static final Pattern PRIVATE_NAME = Pattern.compile(
             "(?i)(^|[-_.])(prod|production|private|keystore)([-_.]|$)");
@@ -44,10 +44,14 @@ final class WorkspaceAccess {
      * 仓库分析必须在首次打开目录前核验隔离能力。实验策略、环境变量和仓库配置都不能授予资格
      */
     static WorkspaceAccess forAnalysis(Path input, Path scratch, Path output) throws WorkspaceException {
+        requireIsolation();
+        return authorize(input, scratch, output);
+    }
+
+    static void requireIsolation() throws WorkspaceException {
         if (!WorkerInput.REPOSITORY.isSupported()) {
             throw new WorkspaceException(ISOLATION_UNAVAILABLE);
         }
-        return authorize(input, scratch, output);
     }
 
     // 独立验证宿主读写边界，不启动解析器。分析入口只走 forAnalysis
@@ -66,16 +70,7 @@ final class WorkspaceAccess {
      * 只为任务内的静态处理提供只读视图。没有返回原路径、执行程序或写文件的能力
      */
     InputSnapshot read(Path relative) throws WorkspaceException {
-        if (relative == null || relative.getFileSystem() != FileSystems.getDefault() || relative.getRoot() != null
-                || relative.getNameCount() > MAX_DIRECTORY_DEPTH + 1 || !relative.equals(relative.normalize())) {
-            throw new WorkspaceException(INVALID_PATH);
-        }
-        for (Path part : relative) {
-            if (part.toString().isBlank() || part.toString().startsWith(".")
-                    || PRIVATE_NAME.matcher(part.toString()).find()) {
-                throw new WorkspaceException(INVALID_PATH);
-            }
-        }
+        checkRelative(relative);
         int limit = limit(relative.getFileName().toString());
         revalidate();
         ByteBuffer bytes = files.read(new ReadRequest(input.request.path, input.chain.getLast(), relative, limit));
@@ -83,7 +78,32 @@ final class WorkspaceAccess {
         return new InputSnapshot(bytes);
     }
 
-    private static int limit(String name) throws WorkspaceException {
+    /**
+     * 对尚未打开的路径先保守排除大小写及规范等价别名，不能替代物理身份检查
+     */
+    static Path folded(Path path) {
+        return Path.of(Normalizer.normalize(path.toString(), Normalizer.Form.NFC).toUpperCase(Locale.ROOT));
+    }
+
+    static boolean restricted(String name) {
+        return name.isBlank() || name.startsWith(".") || PRIVATE_NAME.matcher(name).find()
+                || name.codePoints().anyMatch(Character::isISOControl);
+    }
+
+    static void checkRelative(Path relative) throws WorkspaceException {
+        if (relative == null || relative.getFileSystem() != FileSystems.getDefault() || relative.getRoot() != null
+                || relative.getNameCount() > ResourceLimit.DIRECTORY_DEPTH.maximum() + 1
+                || !relative.equals(relative.normalize())) {
+            throw new WorkspaceException(INVALID_PATH);
+        }
+        for (Path part : relative) {
+            if (restricted(part.toString())) {
+                throw new WorkspaceException(INVALID_PATH);
+            }
+        }
+    }
+
+    static int limit(String name) throws WorkspaceException {
         if (name.endsWith(".java")) {
             return ResourceLimit.JAVA_BYTES.maximum();
         }
@@ -103,7 +123,7 @@ final class WorkspaceAccess {
         output.revalidate(files);
     }
 
-    private static Root root(SecureFileAccess files, Path path, boolean writable) throws WorkspaceException {
+    static Root root(SecureFileAccess files, Path path, boolean writable) throws WorkspaceException {
         if (path == null || path.getFileSystem() != FileSystems.getDefault() || !path.isAbsolute()
                 || path.getParent() == null || path.getNameCount() > MAX_ROOT_DEPTH || !path.equals(path.normalize())) {
             throw new WorkspaceException(INVALID_PATH);
@@ -112,7 +132,7 @@ final class WorkspaceAccess {
         return new Root(request, files.inspect(request));
     }
 
-    private record Root(DirectoryRequest request, List<Identity> chain) {
+    record Root(DirectoryRequest request, List<Identity> chain) {
 
         void revalidate(SecureFileAccess files) throws WorkspaceException {
             if (!chain.equals(files.inspect(request))) {
