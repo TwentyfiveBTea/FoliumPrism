@@ -67,6 +67,14 @@ public record DiscoveryResult(List<Project> projects, List<File> files, List<Ski
         return value != null && DisclosurePolicy.sensitive(value) ? "***" : value;
     }
 
+    /**
+     * 根据完整的原因统计提供恢复建议，不依赖可能截断或遮蔽的路径明细
+     */
+    public List<String> recoveryHints() {
+        return counts.containsKey(DiscoveryReason.SOURCE_ROOT_MISSING)
+                ? List.of("请传入实际模块根目录，或在外置工作区描述中指定正确的 source_root") : List.of();
+    }
+
     public boolean truncated() {
         return counts.values().stream().mapToInt(Integer::intValue).sum() > skipped.size();
     }

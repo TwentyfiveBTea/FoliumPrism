@@ -66,6 +66,8 @@ class InventoryAdmissionTest extends WorkspaceDirectories {
             DiscoveryResult result = tasks.discoveryResult(workspace, id).orElseThrow();
             assertEquals(1, result.files().size());
             assertFalse(result.files().toString().contains("SyntheticToken"));
+            assertTrue(tasks.projectResult(workspace, id).isEmpty());
+            assertEquals(DENIED, assertThrows(WorkspaceException.class, () -> tasks.startProject(scan, registry)).reason());
             assertEquals(DENIED, assertThrows(WorkspaceException.class, () -> tasks.startInput(scan, registry)).reason());
             DiscoveryPlan denied = DiscoveryPlan.forAnalysis(task, paths, policy.forInventory(), plan);
             assertEquals(DENIED, assertThrows(WorkspaceException.class,

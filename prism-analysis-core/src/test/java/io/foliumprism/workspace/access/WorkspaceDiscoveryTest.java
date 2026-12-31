@@ -86,6 +86,18 @@ class WorkspaceDiscoveryTest extends WorkspaceDirectories {
     }
 
     @Test
+    void missingGeneratedDirectoryDoesNotSuggestChangingTheMainRoot() throws IOException {
+        assumeTrue(hasFileAccess());
+        Files.writeString(Files.createDirectories(input.resolve("src/main/java")).resolve("App.java"), "");
+        DiscoveryPolicy permission = new DiscoveryPolicy(Set.of(input), Set.of(input.resolve("target/generated-sources")));
+        DiscoveryResult result = WorkspaceDiscovery.prepare(paths(input), permission, budget, null,
+                FileAccessProvider.current()).discover((entries, included) -> {});
+        assertEquals(1, result.files().size());
+        assertFalse(result.complete());
+        assertTrue(result.recoveryHints().isEmpty());
+    }
+
+    @Test
     void descriptorUnderRootIsRejectedBeforeReadingAnyBytes() throws IOException {
         assumeTrue(hasFileAccess());
         Path descriptor = input.resolve("workspace.yml");

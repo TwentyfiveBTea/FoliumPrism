@@ -1,0 +1,176 @@
+package io.foliumprism.workspace.project;
+
+import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.api.task.enums.ResourceLimit;
+import io.foliumprism.api.task.enums.TaskCode;
+import io.foliumprism.application.task.exception.TaskException;
+import io.foliumprism.model.ModelVersion;
+import io.foliumprism.model.Repository;
+import io.foliumprism.model.SemanticRecord;
+import io.foliumprism.model.Service;
+import io.foliumprism.model.SourceFile;
+import io.foliumprism.model.SourceModule;
+import io.foliumprism.model.Workspace;
+import io.foliumprism.model.enums.RecordType;
+import io.foliumprism.model.graph.SemanticGraph;
+import io.foliumprism.workspace.access.ProjectInput;
+import io.foliumprism.workspace.enums.DiscoveryReason;
+import io.foliumprism.workspace.git.GitState;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
+
+/**
+ * 受信宿主内同一分析范围的工程事实，按本次授权的逻辑输入全量建立
+ */
+public final class ProjectIndex {
+
+    private record ServiceName(String environment, String name) {}
+
+    private final SemanticGraph graph;
+    private final Map<String, Set<DiscoveryReason>> gaps = new HashMap<>();
+    private final Map<ServiceName, List<SemanticRecord>> services = new HashMap<>();
+    private final Map<String, List<SemanticRecord>> sources = new HashMap<>();
+
+    /**
+     * 沿用本次冻结的授权、内存和计时。模块序号从一开始，零表示进入跨仓汇总
+     */
+    @FunctionalInterface
+    public interface Progress {
+
+        void check();
+
+        default void module(int index) {}
+
+        default boolean reserve(long bytes) {
+            return true;
+        }
+    }
+
+    private ProjectIndex(ProjectInput input, TaskBudget budget, Progress progress) {
+        graph = SemanticGraph.assemble(input.version(), add -> contribute(input, add, progress), budget,
+                progress::check, progress::reserve);
+        // 图内同类记录已按稳定身份排序，保留同名目标的完整集合
+        for (SemanticRecord record : graph.records(RecordType.SERVICE)) {
+            progress.check();
+            Service service = (Service) record.fact();
+            for (String name : service.names()) {
+                ServiceName key = new ServiceName(service.environment(), name);
+                List<SemanticRecord> candidates = services.computeIfAbsent(key, ignored -> new ArrayList<>());
+                if (!budget.fits(ResourceLimit.OPTIONS, candidates.size(), 1)) {
+                    throw new TaskException(TaskCode.RESOURCE_LIMIT);
+                }
+                candidates.add(record);
+            }
+        }
+        services.replaceAll((key, values) -> List.copyOf(values));
+        progress.check();
+    }
+
+    /**
+     * 从同一次冻结的逻辑事实建立工程索引。调用方只在全部检查通过后取得结果
+     */
+    public static ProjectIndex build(ProjectInput input, TaskBudget budget, Progress progress) {
+        return new ProjectIndex(input, budget, progress);
+    }
+
+    private void contribute(ProjectInput input, Consumer<SemanticRecord> add, Progress progress) {
+        ModelVersion version = input.version();
+        add.accept(version.record(new Workspace(input.name())));
+        for (ProjectInput.Unit unit : input.units()) {
+            progress.module(unit.project().index());
+            progress.check();
+            GitState state = unit.state();
+            SemanticRecord repository = version.record(new Repository(unit.project().repoKey(),
+                    state.vcs(), state.revision(), state.dirty()));
+            add.accept(repository);
+            if (!unit.coverage().gaps().isEmpty()) {
+                gaps.put(repository.id(), unit.coverage().gaps());
+            }
+            if (!unit.coverage().sourceRoot()) {
+                continue;
+            }
+            List<String> roots = new ArrayList<>();
+            roots.add(unit.project().sourceRoot());
+            roots.addAll(unit.generatedRoots());
+            SemanticRecord module = version.record(new SourceModule(repository.id(), unit.project().moduleKey(), roots));
+            add.accept(module);
+            List<SemanticRecord> configs = files(unit, module, add, progress);
+            ServiceIdentity.contribute(version, repository, module, input.environment(), unit.binding(),
+                    unit.coverage().configsComplete(), configs, add);
+        }
+        progress.module(0);
+    }
+
+    /**
+     * 配置归属由明确的发现范围决定，只有对应源根下的 Java 文件才进入模块源码集合
+     */
+    private List<SemanticRecord> files(ProjectInput.Unit unit, SemanticRecord module,
+                                       Consumer<SemanticRecord> add, Progress progress) {
+        List<SemanticRecord> visible = new ArrayList<>();
+        List<SemanticRecord> configs = new ArrayList<>();
+        String repository = ((SourceModule) module.fact()).repositoryId();
+        Set<String> generated = Set.copyOf(unit.generatedRoots());
+        for (ProjectInput.Entry entry : unit.files()) {
+            progress.check();
+            boolean admitted = switch (entry.inclusion()) {
+                case JAVA -> entry.path().startsWith(unit.project().sourceRoot() + "/");
+                case GENERATED_JAVA -> underGeneratedRoot(entry.path(), generated);
+                case DEFAULT_CONFIG, EXPLICIT_CONFIG -> true;
+            };
+            SemanticRecord file = module.version().record(new SourceFile(repository, module.id(), entry.path(),
+                    entry.fingerprint()));
+            if (!admitted || !entry.identity().repositoryId().equals(repository)
+                    || !entry.identity().moduleId().equals(module.id())
+                    || !entry.identity().fileId().equals(file.id())) {
+                throw new IllegalArgumentException("文件超出已核验的模块范围");
+            }
+            add.accept(file);
+            if (entry.javaSource()) {
+                visible.add(file);
+            } else {
+                configs.add(file);
+            }
+        }
+        sources.put(module.id(), List.copyOf(visible));
+        return configs;
+    }
+
+    private static boolean underGeneratedRoot(String path, Set<String> roots) {
+        for (int end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
+            if (roots.contains(path.substring(0, end))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 按固定清单顺序提供一个模块的 Java 输入，不隐式引入其他模块或宿主类路径
+     */
+    public List<SemanticRecord> sources(String moduleId) {
+        return sources.getOrDefault(moduleId, List.of());
+    }
+
+    /**
+     * 仅按环境及名称查找本版服务，调用方仍须另行判断远程请求的实际目标
+     */
+    public List<SemanticRecord> services(String environment, String name) {
+        return services.getOrDefault(new ServiceName(environment, name), List.of());
+    }
+
+    /**
+     * 只包含本次实际选择中覆盖不完整的仓库，诊断展示截断不影响此处的归属
+     */
+    public Map<String, Set<DiscoveryReason>> gaps() {
+        return Map.copyOf(gaps);
+    }
+
+    public SemanticGraph graph() {
+        return graph;
+    }
+}

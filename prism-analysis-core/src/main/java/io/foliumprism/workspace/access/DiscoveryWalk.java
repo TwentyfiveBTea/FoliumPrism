@@ -57,8 +57,12 @@ final class DiscoveryWalk {
         for (Path path : source.generated()) {
             directory(path, GENERATED_JAVA);
         }
+        boolean complete = true;
         for (Path config : repository.configFiles().stream().sorted().toList()) {
-            configuration(config, repository.defaultCandidates());
+            complete &= configuration(config, repository.defaultCandidates());
+        }
+        if (complete) {
+            inventory.checkedConfigurations();
         }
         inventory.check();
         source.root().revalidate(files);
@@ -76,10 +80,13 @@ final class DiscoveryWalk {
         }
         Entry entry = files.lookup(request(path));
         if (entry == null) {
-            inventory.skip(path, SOURCE_ROOT_MISSING);
+            inventory.skip(path, rule == JAVA ? SOURCE_ROOT_MISSING : MISSING);
         } else if (!entry.directory()) {
             throw new WorkspaceException(NOT_REGULAR);
         } else {
+            if (rule == JAVA) {
+                inventory.foundSourceRoot();
+            }
             walk(path, entry.identity(), rule);
         }
     }
@@ -159,29 +166,31 @@ final class DiscoveryWalk {
         source.root().revalidate(files);
     }
 
-    private void configuration(Path path, boolean optional) throws WorkspaceException {
+    private boolean configuration(Path path, boolean optional) throws WorkspaceException {
         inventory.check();
         if (path.getNameCount() - 1 > depth) {
             inventory.skip(path, DEPTH);
-            return;
+            return false;
         }
         Entry entry = files.lookup(request(path));
         if (entry == null) {
             if (!optional) {
                 inventory.skip(path, MISSING);
             }
+            return optional;
         } else if (entry.directory()) {
             throw new WorkspaceException(NOT_REGULAR);
         } else {
-            include(path, optional ? DEFAULT_CONFIG : EXPLICIT_CONFIG, entry);
+            return include(path, optional ? DEFAULT_CONFIG : EXPLICIT_CONFIG, entry);
         }
     }
 
-    private void include(Path path, Inclusion rule, Entry entry) throws WorkspaceException {
+    private boolean include(Path path, Inclusion rule, Entry entry) throws WorkspaceException {
         File file = inventory.include(path, rule, entry.size());
         if (file != null && (!identities.add(entry.identity()) || included.putIfAbsent(file, entry) != null)) {
             throw new WorkspaceException(OVERLAPPING_ROOTS);
         }
+        return file != null;
     }
 
     /**

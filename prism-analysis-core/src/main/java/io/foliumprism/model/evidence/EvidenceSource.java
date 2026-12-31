@@ -66,13 +66,27 @@ public final class EvidenceSource {
             throw new WorkspaceException(INVALID_INPUT);
         }
         SourceText text = SourceText.decode(bytes);
-        List<FileFingerprint.Field> fields = List.copyOf(approved);
-        FileFingerprint projection = FileFingerprint.project(text, fields);
+        FileFingerprint projection = FileFingerprint.project(text, approved);
         Map<Integer, Integer> ranges = new HashMap<>();
-        for (FileFingerprint.Field field : fields) {
+        for (FileFingerprint.Field field : projection.fields()) {
             ranges.put(field.startUtf16(), field.endUtf16());
         }
         return new EvidenceSource(fileId, text, projection, Map.copyOf(ranges));
+    }
+
+    /**
+     * 从固定输入中的获准投影生成证据。序号同时标识配置字段及其来源，不接受另传的坐标
+     *
+     * @throws IllegalArgumentException 文件标识无效、投影不可用或字段未获准
+     */
+    public static SourceEvidence projected(String fileId, FileFingerprint fingerprint, String ownerId,
+                                           String role, int ordinal) {
+        if (!FILE.matcher(fileId).matches() || fingerprint.kind() != FingerprintKind.PROJECTION
+                || ordinal < 0 || ordinal >= fingerprint.fields().size()) {
+            throw new IllegalArgumentException("无效的配置投影来源");
+        }
+        return SourceEvidence.located(ownerId, role, ordinal, EvidenceOrigin.CONFIG, fileId,
+                fingerprint.digest(), fingerprint.range(ordinal));
     }
 
     public FileFingerprint fingerprint() {

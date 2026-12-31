@@ -13,6 +13,7 @@ import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.ExecutionResources.Reservation;
 import io.foliumprism.execution.policy.ExecutionPolicy;
+import io.foliumprism.model.enums.RecordType;
 import io.foliumprism.workspace.access.DiscoveryPlan;
 import io.foliumprism.workspace.access.InputPlan;
 import io.foliumprism.workspace.access.WorkspaceDiscovery;
@@ -20,6 +21,7 @@ import io.foliumprism.workspace.access.WorkspaceRegistry;
 import io.foliumprism.workspace.discovery.DiscoveryResult;
 import io.foliumprism.workspace.exception.WorkspaceException;
 import io.foliumprism.workspace.input.InputManifest;
+import io.foliumprism.workspace.project.ProjectIndex;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -32,6 +34,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.*;
 import static io.foliumprism.api.task.enums.TaskCode.*;
@@ -168,10 +171,17 @@ public final class TaskCoordinator implements AutoCloseable {
      * 在排队前记录生效基准，固定输入不会推进该基准
      */
     public InputTask startInput(DiscoveryPlan plan, WorkspaceRegistry registry) throws WorkspaceException {
-        return startInput(new InputIntent(plan, registry), null);
+        return startInput(new InputIntent(plan, registry, false), null);
     }
 
-    record InputIntent(DiscoveryPlan plan, WorkspaceRegistry registry) {}
+    /**
+     * 与固定输入使用相同的分析准入，继续识别工程归属，不推进持久版本
+     */
+    public InputTask startProject(DiscoveryPlan plan, WorkspaceRegistry registry) throws WorkspaceException {
+        return startInput(new InputIntent(plan, registry, true), null);
+    }
+
+    record InputIntent(DiscoveryPlan plan, WorkspaceRegistry registry, boolean identify) {}
 
     private InputTask startInput(InputIntent intent, TaskRun previous) throws WorkspaceException {
         DiscoveryPlan plan = intent.plan();
@@ -188,6 +198,9 @@ public final class TaskCoordinator implements AutoCloseable {
                 input.checkBinding();
                 UUID parent = previous == null ? null : previous.id;
                 UUID id = submit(input.task(), parent, null, input, revision, reservation);
+                if (intent.identify()) {
+                    runs.get(id).projectRequest = plan.task();
+                }
                 if (input.isolated()) {
                     runs.get(id).inputIntent = intent;
                 }
@@ -200,14 +213,34 @@ public final class TaskCoordinator implements AutoCloseable {
      * 只交付已核验的输入清单，任务私有字节不进入回执
      */
     public synchronized Optional<InputManifest> inputResult(UUID workspace, UUID id) {
-        return Optional.ofNullable(find(workspace, id).manifest);
+        return result(workspace, id, run -> run.manifest);
+    }
+
+    /**
+     * 工程图随任务回执释放，只交给仍持有本次完整授权的宿主
+     */
+    public synchronized Optional<ProjectIndex> projectResult(UUID workspace, UUID id) {
+        return result(workspace, id, run -> run.project);
     }
 
     /**
      * 重新核验会话授权后获取发现清单。进行中、取消或未经核验时没有清单
      */
     public synchronized Optional<DiscoveryResult> discoveryResult(UUID workspace, UUID id) {
-        return Optional.ofNullable(find(workspace, id).inventory);
+        return result(workspace, id, run -> run.inventory);
+    }
+
+    /**
+     * 工程任务的两份清单和语义图共用原请求与登记范围的授权，空结果不额外要求原请求仍有效
+     */
+    private <T> Optional<T> result(UUID workspace, UUID id, Function<TaskRun, T> read) {
+        TaskRun run = find(workspace, id);
+        T value = read.apply(run);
+        if (value != null && run.projectRequest != null
+                && !run.revision.grant().equals(authorize(run.projectRequest).grant())) {
+            throw new TaskException(DENIED);
+        }
+        return Optional.ofNullable(value);
     }
 
     /**
@@ -437,6 +470,21 @@ public final class TaskCoordinator implements AutoCloseable {
             }
 
             @Override
+            public void resolving() throws InterruptedException {
+                // 派发前已归还扫描许可，等待时不能持有协调器锁或重置任务时限
+                if (run.dispatching) {
+                    if (!run.lease.acquireProcessing(remaining(run))) {
+                        throw new TaskException(TIMEOUT);
+                    }
+                    run.dispatching = false;
+                }
+                synchronized (TaskCoordinator.this) {
+                    TaskCoordinator.this.check(run);
+                    run.enter(TaskStage.RESOLVE);
+                }
+            }
+
+            @Override
             public boolean reserve(long bytes) {
                 return run.lease.reserve(bytes, 0);
             }
@@ -447,6 +495,7 @@ public final class TaskCoordinator implements AutoCloseable {
         TaskCode failure = INTERNAL_ERROR;
         UUID result = null;
         InputPlan.Result prepared = null;
+        ProjectIndex project = null;
         try {
             if (!run.lease.acquireProcessing(remaining(run))) {
                 throw new TaskException(TIMEOUT);
@@ -456,7 +505,11 @@ public final class TaskCoordinator implements AutoCloseable {
                     check(run);
                     run.begin();
                 }
-                if (input != null) {
+                if (input != null && run.projectRequest != null) {
+                    InputPlan.Analysis analysis = input.identify(progress(run), run.id);
+                    prepared = analysis.result();
+                    project = analysis.index();
+                } else if (input != null) {
                     prepared = input.freeze(progress(run), run.id);
                 } else if (discovery != null) {
                     prepared = new InputPlan.Result(discovery.discover(progress(run)), null);
@@ -494,7 +547,7 @@ public final class TaskCoordinator implements AutoCloseable {
                     if (input != null) {
                         run.logBytes = input.logBytes();
                     }
-                    complete(run, result, input, prepared, failure);
+                    complete(run, result, input, prepared, project, failure);
                 } finally {
                     release(run);
                     notifyAll();
@@ -506,7 +559,8 @@ public final class TaskCoordinator implements AutoCloseable {
     /**
      * 提交与取消在同一临界区判断，宿主仍须确认线程退出后才能归还额度
      */
-    private void complete(TaskRun run, UUID result, InputPlan input, InputPlan.Result prepared, TaskCode failure) {
+    private void complete(TaskRun run, UUID result, InputPlan input, InputPlan.Result prepared,
+                          ProjectIndex project, TaskCode failure) {
         if (failure == COMMIT_UNKNOWN) {
             uncertain.add(new Scope(run.request));
         }
@@ -528,8 +582,13 @@ public final class TaskCoordinator implements AutoCloseable {
                         input.checkBinding();
                         requireBase(run);
                     }
-                    run.finishDiscovery(prepared.inventory());
-                    run.manifest = prepared.manifest();
+                    boolean usable = run.projectRequest == null
+                            || project != null && !project.graph().records(RecordType.MODULE).isEmpty();
+                    run.finishDiscovery(prepared.inventory(), usable);
+                    if (usable) {
+                        run.manifest = prepared.manifest();
+                        run.project = project;
+                    }
                 } else {
                     commit(run, result);
                 }

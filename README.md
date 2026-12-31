@@ -26,7 +26,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ## 模块与验证范围
 
-- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算、任务编排及内存语义图，并提供 Java 自检入口，启动独立 JVM 并校验结果。
+- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算、工程归属和服务身份、任务编排及内存语义图，并提供 Java 自检入口，启动独立 JVM 并校验结果。
 - `prism-analysis-worker` 保留内置 JDT 自检入口，另提供受限的单模块输入核验入口。
 - `prism-analysis-cli` 通过 picocli 调用 Core，组装 `target/probe/lib/` 和 `target/probe/worker/lib/` 两组原始 JAR。自检时请保留两者的相对位置，只运行自己构建的受信产物。
 
@@ -116,7 +116,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ### Worker 隔离与仓库准入
 
-**05-A 已通过 macOS 26.3.1 arm64 单用户本地验收，可以进入步骤 06。** [本机实测](docs/project/技术设计/开发前设计/08-验收语料与标准答案.md#单用户本地复验)使用虚构项目和临时绑定的受限应用。当前 CLI 仅支持自检，常规自检分装不提供真实项目分析。
+**05-A 已通过 macOS 26.3.1 arm64 单用户本地验收，满足步骤 06 和 07 的隔离前置条件。** [本机实测](docs/project/技术设计/开发前设计/08-验收语料与标准答案.md#单用户本地复验)使用虚构项目和临时绑定的受限应用。当前 CLI 仅支持自检，常规自检分装不提供真实项目分析。
 
 本地验收允许系统确认给定路径的存在性，也允许同一应用身份的测试探针在自有容器内互见合成标记。两项均单独记录。正式 Worker 不得主动探查其他路径、读取外部正文、列目录、写入项目数据或串用其他任务的输入。多用户、远程运行或引入可执行扩展前须重新评估。
 
@@ -168,6 +168,22 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 ./mvnw -B -ntp -pl prism-analysis-core '-Dtest=FactTest,InputFactTest,BasisTest,GraphTest,RecursiveCallTest,RelationTest,SymbolTest,EntityTest,OccurrenceTest,SourceEvidenceTest,SourceTextTest,SourceSnippetTest,DecisionTest,E01Semantic*Test,CanonicalJsonTest,StableIdsTest' test
 ```
 
+### 工程边界与服务身份
+
+步骤 07 由受信宿主调用 `TaskCoordinator.startProject`。沿用分析准入、会话登记和输入复核，在本次模块副本全部派发成功后，用 `projectResult` 取得内存中的 [ProjectIndex](prism-analysis-core/src/main/java/io/foliumprism/workspace/project/ProjectIndex.java)。读取该任务的工程图、输入清单或发现清单时，均复核原始请求和登记范围的授权。结果随回执释放，不推进生效版本。独立清单和 `startInput` 保留原有行为。
+
+- 直接传入的每个根只识别 `app` 模块的 `main` 源集，默认源根为 `src/main/java`。外置描述可指定模块、生产源根和配置清单。生成源码目录需要单独授权。缺失生产源根时保留缺口，提示传入实际模块根或修改 `source_root`，不下探子工程。
+- `sources(moduleId)` 仅返回该模块已核验的生产 Java 文件。配置单独归属，测试目录、其他仓库、宿主类路径不补充可见声明。当前不解析 Maven 多模块依赖。
+- 服务身份由仓库和模块键确定。人工绑定优先，保留被覆盖的配置证据。选中的人工名称须符合语义模型的名称约束，保留大小写。没有可靠名称时保留服务和 `UNKNOWN_SERVICE` 诊断，不从目录名推定。
+- `services(environment, name)` 在本次范围内按环境和名称精确查找，按稳定标识返回全部候选。超出候选预算时拒绝建图，不截断候选或自动选定远程目标。
+- 配置只消费已核验的 `spring.application.name` 投影。专项测试使用人工核实的字段和原文位置。正式配置提取留到步骤 08，投影不可用时保留缺口。当前没有新增 CLI 命令。
+
+在仓库根目录运行步骤 07 专项测试。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=ProjectInputTest,ProjectBoundaryTest,ServiceIdentityTest,E01ProjectTest,E01InputTest,E01Semantic*Test,GitInputTest,FileFingerprintTest,InputTaskTest,RepositoryAdmissionTest,InventoryAdmissionTest,WorkspaceYamlTest,WorkspaceDiscoveryTest,DiscoveryInventoryTest,GraphTest' test
+```
+
 ### Core 包结构
 
 以 [`io.foliumprism`](prism-analysis-core/src/main/java/io/foliumprism) 为根包，按功能域组织代码。异常和枚举分别放在所属功能域的 `exception` 和 `enums` 子包。
@@ -192,7 +208,8 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 | `model.relation`、`model.graph` | 关系投影、同版校验、双向索引和证据反查 | `Relation`、`SemanticGraph`、`GraphValidator` |
 | `resolution`、`resolution.enums` | 单值判定、候选合并和排除依据 | `Decision`、`Option`、`State`、`Verdict` |
 | `workspace.configuration` | 路径和外置描述的归一化、仓库选择 | `WorkspaceRequest`、`WorkspaceDescription`、`Repository`、`WorkspaceYaml` |
-| `workspace.access` | 授权和输出预检、只读发现、会话登记及输入复核 | `DiscoveryPlan`、`InventoryAdmission`、`GuardedFileAccess`、`WorkspaceDiscovery`、`OutputPlan`、`WorkspaceAccess`、`SecureFileAccess`、`WorkspaceRegistry`、`InputPlan`、`InputFreeze` |
+| `workspace.access` | 授权和输出预检、只读发现、会话登记及输入复核 | `DiscoveryPlan`、`InventoryAdmission`、`GuardedFileAccess`、`WorkspaceDiscovery`、`OutputPlan`、`WorkspaceAccess`、`SecureFileAccess`、`WorkspaceRegistry`、`InputPlan`、`InputFreeze`、`ProjectInput` |
+| `workspace.project` | 工程归属、模块可见源码、服务名称依据和同名候选 | `ProjectIndex`、`ServiceIdentity` |
 | `workspace.input` | 输入清单、文件指纹和位置验证 | `InputManifest`、`FileFingerprint`、`SourceText` |
 | `workspace.git` | 受控的仓库版本与变更核验 | `GitState`、`GitInspection` |
 | `workspace.discovery` | 文件清单、覆盖缺口、统计和发现预算 | `DiscoveryInventory`、`DiscoveryResult` |

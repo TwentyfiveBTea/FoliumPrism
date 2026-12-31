@@ -27,11 +27,15 @@ public final class FileFingerprint {
     private final FingerprintKind kind;
     private final String digest;
     private final Integer byteLength;
+    private final List<Field> fields;
+    private final List<SourceText.Range> ranges;
 
-    private FileFingerprint(FingerprintKind kind, ByteBuffer bytes) {
+    private FileFingerprint(FingerprintKind kind, ByteBuffer bytes, List<Field> fields, List<SourceText.Range> ranges) {
         this.kind = kind;
         digest = bytes == null ? null : CanonicalJson.raw(bytes);
         byteLength = bytes == null ? null : bytes.remaining();
+        this.fields = fields;
+        this.ranges = List.copyOf(ranges);
     }
 
     /**
@@ -48,11 +52,11 @@ public final class FileFingerprint {
     }
 
     public static FileFingerprint javaSource(ByteBuffer bytes) {
-        return new FileFingerprint(RAW, bytes);
+        return new FileFingerprint(RAW, bytes, List.of(), List.of());
     }
 
     public static FileFingerprint unavailable() {
-        return new FileFingerprint(UNAVAILABLE, null);
+        return new FileFingerprint(UNAVAILABLE, null, List.of(), List.of());
     }
 
     /**
@@ -63,14 +67,16 @@ public final class FileFingerprint {
         if (fields.size() > MAX_FIELDS) {
             throw new WorkspaceException(LIMIT_EXCEEDED);
         }
+        List<Field> approved = List.copyOf(fields);
+        List<SourceText.Range> ranges = new ArrayList<>();
         List<List<?>> values = new ArrayList<>();
         int end = 0;
-        for (Field field : fields) {
+        for (Field field : approved) {
             if (!"spring.application.name".equals(field.key()) || field.ordinal() != values.size()
                     || field.state() == null || field.startUtf16() < end || field.startUtf16() >= field.endUtf16()) {
                 throw new WorkspaceException(INVALID_INPUT);
             }
-            text.check(field.startUtf16(), field.endUtf16());
+            ranges.add(text.range(field.startUtf16(), field.endUtf16()));
             String value = field.publicValue();
             if (field.state() == KNOWN ? value == null || !SERVICE_NAME.matcher(value).matches()
                     || value.length() > field.endUtf16() - field.startUtf16() : value != null) {
@@ -79,7 +85,23 @@ public final class FileFingerprint {
             end = field.endUtf16();
             values.add(Arrays.asList(field.key(), field.ordinal(), field.state().name(), value, field.startUtf16(), end));
         }
-        return new FileFingerprint(PROJECTION, ByteBuffer.wrap(CanonicalJson.bytes(values)));
+        return new FileFingerprint(PROJECTION, ByteBuffer.wrap(CanonicalJson.bytes(values)), approved, ranges);
+    }
+
+    /**
+     * 返回经过校验的只读投影。非投影文件也返回空列表，调用方须通过种类区分不可用状态
+     */
+    public List<Field> fields() {
+        return fields;
+    }
+
+    /**
+     * 按投影字段的序号取原始位置，不保留可还原正文的解码对象
+     *
+     * @throws IndexOutOfBoundsException 该序号不存在
+     */
+    public SourceText.Range range(int ordinal) {
+        return ranges.get(ordinal);
     }
 
     public FingerprintKind kind() {

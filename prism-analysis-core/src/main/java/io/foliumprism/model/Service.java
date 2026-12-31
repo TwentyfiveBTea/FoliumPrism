@@ -15,11 +15,18 @@ public record Service(String repositoryId, String serviceKey, List<String> modul
 
     static final Pattern NAME = Pattern.compile("[a-zA-Z0-9][a-zA-Z0-9._-]{0,8191}");
 
+    /**
+     * 外置人工绑定和语义记录共用同一套可公开名称约束，不折叠大小写
+     */
+    public static boolean validName(String name) {
+        return name != null && NAME.matcher(name).matches();
+    }
+
     public Service {
         moduleIds = CanonicalJson.sortedUnique(moduleIds);
         names = CanonicalJson.sortedUnique(names);
         if (moduleIds.isEmpty() || !NAME.matcher(serviceKey).matches() || !NAME.matcher(environment).matches()
-                || !names.stream().allMatch(name -> NAME.matcher(name).matches())) {
+                || !names.stream().allMatch(Service::validName)) {
             throw new IllegalArgumentException("服务归属或逻辑名称无效");
         }
     }

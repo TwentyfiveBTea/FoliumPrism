@@ -52,6 +52,13 @@ class WorkspaceYamlTest {
             """;
 
     @Test
+    void unselectedBindingsDoNotParticipateInServiceResolution() throws Exception {
+        WorkspaceRequest request = WorkspaceRequest.create(BASE, List.of(), WORKSPACE, List.of("products"));
+        WorkspaceDescription selected = request.resolve(UTF_8.encode(YAML.replace("OrderApp", "订单服务")));
+        assertEquals(Map.of("products", "123"), selected.bindings());
+    }
+
+    @Test
     void resolvesFromTheDescriptorAndRestrictsRepositoriesAndBindingsTogether() throws Exception {
         WorkspaceRequest request = WorkspaceRequest.create(BASE, List.of(), WORKSPACE, List.of());
         ByteBuffer input = UTF_8.encode("--" + YAML).position(2).asReadOnlyBuffer();

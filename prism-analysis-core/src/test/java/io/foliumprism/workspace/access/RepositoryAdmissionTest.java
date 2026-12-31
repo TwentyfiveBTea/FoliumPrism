@@ -17,9 +17,11 @@ import io.foliumprism.execution.isolation.WorkerIsolation;
 import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
+import io.foliumprism.model.enums.RecordType;
 import io.foliumprism.workspace.configuration.WorkspaceRequest;
 import io.foliumprism.workspace.exception.WorkspaceException;
 import io.foliumprism.workspace.policy.DiscoveryPolicy;
+import io.foliumprism.workspace.project.ProjectIndex;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -35,6 +37,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -71,6 +74,44 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
         DiscoveryPolicy policy = new DiscoveryPolicy(Set.of(roots), Set.of());
         return new DiscoveryPlan(intent, (resources, check) ->
                 WorkspaceDiscovery.preflight(request, policy, intent.budget(), out, resources, gate, check, FileAccessProvider::current));
+    }
+
+    @Test
+    void projectStageChecksTheGrantAndPublishesOnlyAnEphemeralGraphAfterAllTransfers() throws Exception {
+        AtomicBoolean granted = new AtomicBoolean(true);
+        ControlledSource source = new ControlledSource() {
+
+            @Override
+            public Revision current(AnalysisRequest request) {
+                return request.equals(intent) && !granted.get() ? null : super.current(request);
+            }
+        };
+        AtomicInteger launches = new AtomicInteger();
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> launches.incrementAndGet());
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults());
+             TaskCoordinator tasks = new TaskCoordinator(source, resources)) {
+            InputTask task = tasks.startProject(plan(gate, input, other), registry);
+            UUID workspace = task.request().workspaceId();
+            TaskReceipt receipt = tasks.await(workspace, task.id());
+            assertEquals(SUCCEEDED, receipt.state());
+            assertEquals(TaskStage.RESOLVE, receipt.stage());
+            assertEquals(3, launches.get());
+            assertNull(receipt.committed());
+            ProjectIndex index = tasks.projectResult(workspace, task.id()).orElseThrow();
+            assertEquals(2, index.graph().records(RecordType.MODULE).size());
+            assertEquals(2, index.graph().records(RecordType.FILE).size());
+            assertEquals(tasks.inputResult(workspace, task.id()).orElseThrow().inputId(),
+                    index.graph().version().inputId());
+            assertEquals(0, resources.inFlight());
+            granted.set(false);
+            assertEquals(TaskCode.DENIED, assertThrows(TaskException.class,
+                    () -> tasks.projectResult(workspace, task.id())).code());
+            assertEquals(TaskCode.DENIED, assertThrows(TaskException.class,
+                    () -> tasks.inputResult(workspace, task.id())).code());
+            assertEquals(TaskCode.DENIED, assertThrows(TaskException.class,
+                    () -> tasks.discoveryResult(workspace, task.id())).code());
+            assertEquals(SUCCEEDED, tasks.status(workspace, task.id()).state());
+        }
     }
 
     @Test
@@ -159,6 +200,29 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
             assertEquals(SUCCEEDED, retried.state());
             assertEquals(4, launches.get());
             assertNull(retried.committed());
+        }
+    }
+
+    @Test
+    void projectRetryRechecksAdmissionAndKeepsTheRequestedStage() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> {
+            if (calls.incrementAndGet() == 2) {
+                throw new WorkerException(TaskCode.WORKER_FAILED);
+            }
+        });
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            InputTask failed = tasks.startProject(plan(gate, input), registry);
+            UUID workspace = failed.request().workspaceId();
+            assertEquals(TaskCode.WORKER_FAILED, tasks.await(workspace, failed.id()).reason());
+            assertTrue(tasks.projectResult(workspace, failed.id()).isEmpty());
+            UUID next = tasks.retry(workspace, failed.id());
+            assertEquals(SUCCEEDED, tasks.await(workspace, next).state());
+            assertEquals(4, calls.get());
+            assertTrue(tasks.projectResult(workspace, next).isPresent());
+            tasks.releaseReceipt(workspace, next);
+            assertEquals(TaskCode.NOT_FOUND, assertThrows(TaskException.class,
+                    () -> tasks.projectResult(workspace, next)).code());
         }
     }
 

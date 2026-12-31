@@ -13,6 +13,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -34,7 +36,9 @@ public final class DiscoveryInventory {
     private final List<File> files = new ArrayList<>();
     private final List<Skipped> skipped = new ArrayList<>();
     private final Map<DiscoveryReason, Integer> counts = new EnumMap<>(DiscoveryReason.class);
-    private final Set<Project> incomplete = new HashSet<>();
+    private final Set<Project> sourceRoots = new HashSet<>();
+    private final Set<Project> completeConfigs = new HashSet<>();
+    private final Map<Project, Set<DiscoveryReason>> gaps = new HashMap<>();
     private final TaskBudget budget;
     private final Progress progress;
     private int entries;
@@ -124,6 +128,8 @@ public final class DiscoveryInventory {
             }
             return false;
         });
+        sourceRoots.remove(removed);
+        completeConfigs.remove(removed);
         skip(removed, null, MISSING);
     }
 
@@ -145,12 +151,34 @@ public final class DiscoveryInventory {
      * 缺口所属仓库独立于明细上限，防止因截断而误报某仓完整
      */
     public Set<Project> incompleteProjects() {
-        return Set.copyOf(incomplete);
+        return Set.copyOf(gaps.keySet());
+    }
+
+    /**
+     * 生产源根可以为空，缺失源根则不能从同仓配置推断模块。可选配置不存在不算缺口
+     */
+    public record Coverage(boolean sourceRoot, boolean configsComplete, Set<DiscoveryReason> gaps) {}
+
+    public void foundSourceRoot() {
+        sourceRoots.add(project);
+    }
+
+    public void checkedConfigurations() {
+        completeConfigs.add(project);
+    }
+
+    public Map<Project, Coverage> coverage() {
+        Map<Project, Coverage> result = new HashMap<>();
+        for (Project owner : projects) {
+            result.put(owner, new Coverage(sourceRoots.contains(owner), completeConfigs.contains(owner),
+                    Set.copyOf(gaps.getOrDefault(owner, Set.of()))));
+        }
+        return Map.copyOf(result);
     }
 
     private void skip(Project owner, Path path, DiscoveryReason reason) {
         if (reason.issue() != null) {
-            incomplete.add(owner);
+            gaps.computeIfAbsent(owner, ignored -> EnumSet.noneOf(DiscoveryReason.class)).add(reason);
         }
         counts.merge(reason, 1, Integer::sum);
         if (skipped.size() < budget.limit(DIAGNOSTICS)) {

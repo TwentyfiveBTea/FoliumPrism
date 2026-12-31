@@ -62,6 +62,38 @@ class InputTaskTest extends WorkspaceDirectories {
     }
 
     @Test
+    void configurationWithoutASourceRootOnlyDeliversTheDiscoveryDiagnostic() throws Exception {
+        Files.move(folder, folder.resolveSibling("unselected"));
+        Files.writeString(Files.createDirectories(input.resolve("src/main/resources")).resolve("application.yml"),
+                "spring.application.name: shop");
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            InputTask task = tasks.startProject(plan(FileAccessProvider.current(), TaskBudget.defaults()), registry);
+            UUID workspace = task.request().workspaceId();
+            TaskReceipt receipt = tasks.await(workspace, task.id());
+            assertEquals(FAILED, receipt.state());
+            assertEquals(TaskCode.NO_USABLE_INPUT, receipt.reason());
+            assertTrue(tasks.projectResult(workspace, task.id()).isEmpty());
+            assertTrue(tasks.inputResult(workspace, task.id()).isEmpty());
+            assertFalse(tasks.discoveryResult(workspace, task.id()).orElseThrow().complete());
+            assertEquals(List.of("请传入实际模块根目录，或在外置工作区描述中指定正确的 source_root"),
+                    tasks.discoveryResult(workspace, task.id()).orElseThrow().recoveryHints());
+        }
+    }
+
+    @Test
+    void failedProjectDoesNotExposeFrozenInputOrPartOfTheGraph() throws Exception {
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            TaskBudget budget = TaskBudget.defaults().with(ResourceLimit.RECORDS, 3);
+            InputTask run = tasks.startProject(plan(FileAccessProvider.current(), budget), registry);
+            UUID workspace = run.request().workspaceId();
+            assertEquals(TaskCode.RESOURCE_LIMIT, tasks.await(workspace, run.id()).reason());
+            assertTrue(tasks.inputResult(workspace, run.id()).isEmpty());
+            assertTrue(tasks.projectResult(workspace, run.id()).isEmpty());
+            assertTrue(tasks.lastSuccess(run.request()).isEmpty());
+        }
+    }
+
+    @Test
     void capturesTheExistingGenerationWithoutPublishingOrPretendingToParse() throws Exception {
         try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
             DiscoveryPlan plan = plan(FileAccessProvider.current(), TaskBudget.defaults());

@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.LongPredicate;
 import java.util.stream.Stream;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.*;
@@ -37,26 +38,34 @@ final class GraphBuilder {
     private final TaskBudget budget;
     private final Runnable check;
     private final Map<String, SemanticRecord> records = new TreeMap<>();
+    private final LongPredicate reserve;
+    private boolean sealed;
     private int relations;
     private long bytes;
 
-    GraphBuilder(ModelVersion version, TaskBudget budget, Runnable check) {
+    GraphBuilder(ModelVersion version, TaskBudget budget, Runnable check, LongPredicate reserve) {
+        this.reserve = reserve;
         this.version = version;
         this.budget = budget;
         this.check = check;
     }
 
-    Map<String, SemanticRecord> collect(Iterable<SemanticRecord> inputs) {
+    Map<String, SemanticRecord> collect(SemanticGraph.Contributions inputs) {
         checkpoint();
         List<SemanticRecord> decisions = new ArrayList<>();
-        for (SemanticRecord record : inputs) {
+        Thread owner = Thread.currentThread();
+        inputs.produce(record -> {
+            if (Thread.currentThread() != owner || sealed) {
+                throw new IllegalStateException("只能在本轮收集期间同步提交事实");
+            }
             if (record.fact() instanceof Relation edge && edge.kind().requiresDecision()) {
                 throw new IllegalArgumentException("判定边只能由原始判定投影");
             }
             if (add(record) && record.fact() instanceof Decision) {
                 decisions.add(record);
             }
-        }
+        });
+        sealed = true;
         new GraphValidator(records, this::checkpoint).validate();
         for (SemanticRecord record : decisions) {
             checkpoint();
@@ -86,7 +95,7 @@ final class GraphBuilder {
         // 以可复算的规范负载字节计费，索引还受独立条数约束，不声称这是 JVM 堆占用
         long size = CanonicalJson.sizeWithin(List.of(record.id(), record.revision().revisionId(), fact.key(),
                 fact.data(), fact.location(), record.basis().projection()), budget.limit(MEMORY_BYTES) - bytes);
-        if (size < 0) {
+        if (size < 0 || !reserve.test(size)) {
             throw new TaskException(RESOURCE_LIMIT);
         }
         if (fact instanceof Relation) {

@@ -17,6 +17,7 @@ import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.workspace.discovery.DiscoveryResult;
 import io.foliumprism.workspace.input.InputManifest;
+import io.foliumprism.workspace.project.ProjectIndex;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -69,6 +70,8 @@ final class TaskRun {
     int discovered;
     DiscoveryResult inventory;
     InputManifest manifest;
+    AnalysisRequest projectRequest;
+    ProjectIndex project;
     private long inputBytes;
     long logBytes;
     private int failed;
@@ -225,7 +228,7 @@ final class TaskRun {
      * 发现阶段的文件尚未解析，独立统计，不向已验证文件列表写入临时标识
      * 每类缺口只生成一条摘要，原始数量和明细由清单保留
      */
-    void finishDiscovery(DiscoveryResult result) {
+    void finishDiscovery(DiscoveryResult result, boolean usable) {
         result.counts().forEach((reason, count) -> {
             TaskCode issue = reason.issue();
             if (issue != null) {
@@ -234,7 +237,7 @@ final class TaskRun {
             }
         });
         inventory = result;
-        if (result.files().isEmpty()) {
+        if (!usable || result.files().isEmpty()) {
             fail(counts.containsKey(FILE_LIMIT) || counts.containsKey(RESOURCE_LIMIT)
                     ? RESOURCE_LIMIT : NO_USABLE_INPUT);
             return;

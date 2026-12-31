@@ -24,6 +24,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 
 import static io.foliumprism.model.enums.Dimension.BASIS;
 import static io.foliumprism.model.enums.RecordType.SOURCE_EVIDENCE;
@@ -55,7 +57,25 @@ public final class SemanticGraph {
      */
     public static SemanticGraph build(ModelVersion version, Iterable<SemanticRecord> inputs,
                                       TaskBudget budget, Runnable check) {
-        GraphBuilder builder = new GraphBuilder(Objects.requireNonNull(version), budget, check);
+        return assemble(version, inputs::forEach, budget, check, bytes -> true);
+    }
+
+    /**
+     * 同步逐条生成事实，不保留接收器，任一拒绝必须中止本次贡献
+     */
+    @FunctionalInterface
+    public interface Contributions {
+
+        void produce(Consumer<SemanticRecord> add);
+    }
+
+    /**
+     * 在生成阶段逐条校验并预留宿主内存，避免先建立完整的未计量记录集合
+     * 调用方在任务退出时统一归还预留，生成与校验期间均执行任务检查点
+     */
+    public static SemanticGraph assemble(ModelVersion version, Contributions inputs, TaskBudget budget,
+                                         Runnable check, LongPredicate reserve) {
+        GraphBuilder builder = new GraphBuilder(Objects.requireNonNull(version), budget, check, reserve);
         return new SemanticGraph(version, builder.collect(inputs), budget, builder::checkpoint);
     }
 

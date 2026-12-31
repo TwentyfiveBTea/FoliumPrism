@@ -10,6 +10,7 @@ import io.foliumprism.workspace.discovery.DiscoveryResult;
 import io.foliumprism.workspace.exception.WorkspaceException;
 import io.foliumprism.workspace.input.FileFingerprint.Field;
 import io.foliumprism.workspace.input.InputManifest;
+import io.foliumprism.workspace.project.ProjectIndex;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -35,6 +36,11 @@ public final class InputPlan {
          * 已完成所有原仓访问，释放扫描许可后按模块申请独立进程许可
          */
         default void dispatch() {}
+
+        /**
+         * 等待宿主处理许可，后续工程建图与输入冻结共用同一任务预算
+         */
+        default void resolving() throws InterruptedException {}
     }
 
     /**
@@ -46,6 +52,31 @@ public final class InputPlan {
             // 所有任务在交付前统一处理清单，内部复核和输入指纹仍沿用原始逻辑路径
             inventory = inventory.disclosed();
         }
+    }
+
+    record Prepared(Result result, ProjectInput project) {}
+
+    /**
+     * 仅供宿主交付本次已核验的工程结果，无可用输入时只有发现清单
+     */
+    public record Analysis(Result result, ProjectIndex index) {}
+
+    public Analysis identify(Progress progress, UUID runId) throws WorkspaceException, InterruptedException {
+        InputFreeze freeze = new InputFreeze(workspace, files, binding, task.budget(), progress);
+        Prepared prepared = freeze.run(scopeId, file -> null, runId, true);
+        if (prepared.project() == null) {
+            return new Analysis(prepared.result(), null);
+        }
+        progress.resolving();
+        checkBinding();
+        ProjectIndex index = ProjectIndex.build(prepared.project(), task.budget(), freeze);
+        checkBinding();
+        return new Analysis(prepared.result(), index);
+    }
+
+    Prepared prepare(Progress progress, Projection projection, UUID runId) throws WorkspaceException {
+        return new InputFreeze(workspace, files, binding, task.budget(), progress)
+                .run(scopeId, projection, runId, true);
     }
 
     @FunctionalInterface
@@ -123,7 +154,7 @@ public final class InputPlan {
      */
     public Result freeze(Progress progress, UUID runId) throws WorkspaceException {
         return new InputFreeze(workspace, files, binding, task.budget(), progress)
-                .run(scopeId, file -> null, runId);
+                .run(scopeId, file -> null, runId, false).result();
     }
 
     /**
@@ -144,6 +175,7 @@ public final class InputPlan {
      * 包内虚构语料可交付人工核实的字段，不能接触私有副本
      */
     Result freeze(Progress progress, Projection projection) throws WorkspaceException {
-        return new InputFreeze(workspace, files, binding, task.budget(), progress).run(scopeId, projection, null);
+        return new InputFreeze(workspace, files, binding, task.budget(), progress)
+                .run(scopeId, projection, null, false).result();
     }
 }

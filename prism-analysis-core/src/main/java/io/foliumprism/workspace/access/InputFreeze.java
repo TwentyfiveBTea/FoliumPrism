@@ -5,6 +5,7 @@ import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
+import io.foliumprism.model.Service;
 import io.foliumprism.workspace.access.GitMetadata.Observation;
 import io.foliumprism.workspace.access.GitMetadata.Version;
 import io.foliumprism.workspace.access.SecureFileAccess.Entry;
@@ -20,6 +21,7 @@ import io.foliumprism.workspace.git.GitState;
 import io.foliumprism.workspace.input.FileFingerprint;
 import io.foliumprism.workspace.input.InputManifest;
 import io.foliumprism.workspace.input.SourceText;
+import io.foliumprism.workspace.project.ProjectIndex;
 
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
@@ -36,7 +38,7 @@ import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.*;
 /**
  * 单次任务独占的读取账本。内存副本仅在本次处理许可内存活，不随任务回执、登记或清单保留
  */
-final class InputFreeze implements DiscoveryInventory.Progress {
+final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Progress {
 
     private static final long GIT_WORK_BYTES = 16L * 1024 * 1024;
     private static final long CHANGE_OVERHEAD_BYTES = 512;
@@ -68,16 +70,20 @@ final class InputFreeze implements DiscoveryInventory.Progress {
      * 首次枚举固定文件版本。复核时不复用枚举结果，重新验证整个选择和实际字节，
      * 包括没有进入公开指纹的配置值
      */
-    InputPlan.Result run(String scopeId, InputPlan.Projection projection, UUID runId) throws WorkspaceException {
+    InputPlan.Prepared run(String scopeId, InputPlan.Projection projection, UUID runId, boolean identify)
+            throws WorkspaceException {
         if (workspace.session() != null && runId == null) {
             throw new WorkspaceException(DENIED);
         }
         checkpoint();
         workspace.verifyDescriptor(this::checkpoint);
+        if (identify && !binding.description().bindings().values().stream().allMatch(Service::validName)) {
+            throw new WorkspaceException(INVALID_INPUT);
+        }
         Survey first = workspace.survey(this);
         inventory = first.result();
         if (inventory.files().isEmpty()) {
-            return new InputPlan.Result(inventory, null);
+            return new InputPlan.Prepared(new InputPlan.Result(inventory, null), null);
         }
         reserveCopies();
         Map<Project, Version> before = new HashMap<>();
@@ -121,10 +127,14 @@ final class InputFreeze implements DiscoveryInventory.Progress {
             throw new WorkspaceException(INVALID_INPUT);
         }
         checkpoint();
+        ProjectInput project = identify ? new ProjectInput(binding.description(), workspace.sources(), first, manifest,
+                fingerprints, states, () -> check(0, 0)) : null;
         if (workspace.session() != null) {
             dispatch(manifest, runId);
         }
-        return new InputPlan.Result(inventory, manifest);
+        snapshots.clear();
+        checkpoint();
+        return new InputPlan.Prepared(new InputPlan.Result(inventory, manifest), project);
     }
 
     /**
@@ -196,7 +206,7 @@ final class InputFreeze implements DiscoveryInventory.Progress {
         progress.reading(project.index(), copied);
         Source source = workspace.sources().get(project.index() - 1);
         GitMetadata metadata = new GitMetadata(files, source, this::checkpoint);
-        boolean authorized = !first.incomplete().contains(project) && workspace.allowsGit(source);
+        boolean authorized = first.coverage().get(project).gaps().isEmpty() && workspace.allowsGit(source);
         Map<String, ByteBuffer> inputs = new HashMap<>();
         if (authorized) {
             snapshots.forEach((file, snapshot) -> {
@@ -251,6 +261,17 @@ final class InputFreeze implements DiscoveryInventory.Progress {
     private void checkpoint() throws WorkspaceException {
         check(0, 0);
         binding.check();
+    }
+
+    @Override
+    public void module(int index) {
+        progress.reading(index, copied);
+    }
+
+    @Override
+    public void check() {
+        workspace.checkAdmission();
+        check(0, 0);
     }
 
     @Override

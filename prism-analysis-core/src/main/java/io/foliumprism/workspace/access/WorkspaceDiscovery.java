@@ -45,14 +45,14 @@ public final class WorkspaceDiscovery {
     private final WorkerIsolation.Session session;
 
     record Survey(DiscoveryResult result, Map<DiscoveryResult.File, SecureFileAccess.Entry> entries,
-                  Set<DiscoveryResult.Project> incomplete) {
+                  Map<DiscoveryResult.Project, DiscoveryInventory.Coverage> coverage) {
 
         /**
          * 必须比较实际纳入的对象与覆盖缺口，排除项自身的增删不进入输入版本
          */
         void verify(Survey current) throws WorkspaceException {
             if (!entries.equals(current.entries) || !result.files().equals(current.result.files())
-                    || !incomplete.equals(current.incomplete)) {
+                    || !coverage.equals(current.coverage)) {
                 throw new WorkspaceException(CHANGED);
             }
             for (DiscoveryReason reason : DiscoveryReason.values()) {
@@ -406,7 +406,7 @@ public final class WorkspaceDiscovery {
             }
         }
         return new Survey(inventory.finish(description.excludedRepositories()), walk.entries(),
-                inventory.incompleteProjects());
+                inventory.coverage());
     }
 
     private void missingOrThrow(DiscoveryInventory inventory, Source source, int index, WorkspaceException failure)
