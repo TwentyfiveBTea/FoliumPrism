@@ -26,11 +26,11 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ## 模块与验证范围
 
-- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算和任务编排，并提供 Java 自检入口，启动独立 JVM 并校验结果。
+- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算、任务编排及内存语义图，并提供 Java 自检入口，启动独立 JVM 并校验结果。
 - `prism-analysis-worker` 保留内置 JDT 自检入口，另提供受限的单模块输入核验入口。
 - `prism-analysis-cli` 通过 picocli 调用 Core，组装 `target/probe/lib/` 和 `target/probe/worker/lib/` 两组原始 JAR。自检时请保留两者的相对位置，只运行自己构建的受信产物。
 
-`verify` 会核对两个目录的文件及其内容，并从独立进程执行命令行和 Java 调用测试。使用 `--help` 查看参数。自检只验证工程连通性与样例行为，尚未实现对真实仓库的安全隔离和语义分析。
+`verify` 会核对两个目录的文件及其内容，并从独立进程执行命令行和 Java 调用测试。使用 `--help` 查看参数。自检只验证工程连通性与样例行为。当前分装没有绑定受限分析应用，不能用来分析真实仓库。
 
 ### 双仓验收语料
 
@@ -151,6 +151,23 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 
 可选 `--with-aliases` 额外检查已绑定的本机测试地址 `192.0.2.51`、`198.51.100.51`、`2001:db8:1::51`、`2001:db8:2::51`。脚本不修改网络，不连接未能绑定的地址。步骤 32 对实际发行物补验隔离实网、系统 DNS、宿主转发和独立流量记录。
 
+### 语义事实与不确定性
+
+步骤 06 在 Core 内使用已固定的输入和人工提供的声明、映射及候选依据构建[只读语义图](prism-analysis-core/src/main/java/io/foliumprism/model/graph/SemanticGraph.java)。当前没有自动提取项目语义或查询整条调用链的 CLI 命令。
+
+以 [E01 双仓样例](prism-analysis-core/src/test/java/io/foliumprism/corpus/E01SemanticTest.java)为例，同一行的两次 `client.find(id)` 共享方法声明，分别保留调用位置。从商品端点反查得到一个请求、一个客户端方法、两个调用点和一个调用者。未被调用的端点仍在目录内。
+
+- [单值判定](prism-analysis-core/src/main/java/io/foliumprism/resolution/Decision.java)依次检查冲突、无可行目标、条件不足或选择不唯一、依据充分。对应状态为 `CONFLICT`、`UNRESOLVED`、`CANDIDATE`、`RESOLVED`。确认只适用于本次静态输入。排除理由可查，排除项不产生边。
+- [推导依据](prism-analysis-core/src/main/java/io/foliumprism/model/Basis.java)记录规则版本、直接证据和使用过的修订维度。图会检查对象归属、引用闭合、文件指纹及依据环。方法可以递归，推导不能循环自证。
+- [直接证据](prism-analysis-core/src/main/java/io/foliumprism/model/evidence/SourceEvidence.java)仅保留定位信息。回源须另行授权并核对同版文件，当前只允许返回符合披露规则的简单 Java 调用表达式。配置、人工绑定和无法安全判断的内容不提供片段。
+- 建图在任务内串行执行，复用任务预算和取消检查。最多 30 万条记录，其中关系最多 10 万条，每个判定最多 1,000 个选项。超限拒绝建图。诊断仅限制展示条数，分类总数保留。
+
+在仓库根目录运行步骤 06 专项测试。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=FactTest,InputFactTest,BasisTest,GraphTest,RecursiveCallTest,RelationTest,SymbolTest,EntityTest,OccurrenceTest,SourceEvidenceTest,SourceTextTest,SourceSnippetTest,DecisionTest,E01Semantic*Test,CanonicalJsonTest,StableIdsTest' test
+```
+
 ### Core 包结构
 
 以 [`io.foliumprism`](prism-analysis-core/src/main/java/io/foliumprism) 为根包，按功能域组织代码。异常和枚举分别放在所属功能域的 `exception` 和 `enums` 子包。
@@ -169,6 +186,11 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 | `execution.policy` | 受信宿主的并发与关闭策略 | `ExecutionPolicy` |
 | `execution.enums` | Worker 输入类别 | `WorkerInput` |
 | `identity` | 规范 JSON、逻辑身份、范围、配置与修订摘要 | `CanonicalJson`、`StableIds` |
+| `model`、`model.enums` | 记录身份、三维修订、固定输入和依据 | `ModelVersion`、`Fact`、`SemanticRecord`、`Basis` |
+| `model.symbol`、`model.entity` | 语言声明、调用点、框架实体和条件 | `Symbol`、`Occurrence`、`Entity`、`HttpMethods`、`Condition` |
+| `model.evidence`、`model.diagnostic` | 版本化来源、片段披露及语义诊断 | `EvidenceSource`、`SourceEvidence`、`SourceSnippet`、`ModelDiagnostic` |
+| `model.relation`、`model.graph` | 关系投影、同版校验、双向索引和证据反查 | `Relation`、`SemanticGraph`、`GraphValidator` |
+| `resolution`、`resolution.enums` | 单值判定、候选合并和排除依据 | `Decision`、`Option`、`State`、`Verdict` |
 | `workspace.configuration` | 路径和外置描述的归一化、仓库选择 | `WorkspaceRequest`、`WorkspaceDescription`、`Repository`、`WorkspaceYaml` |
 | `workspace.access` | 授权和输出预检、只读发现、会话登记及输入复核 | `DiscoveryPlan`、`InventoryAdmission`、`GuardedFileAccess`、`WorkspaceDiscovery`、`OutputPlan`、`WorkspaceAccess`、`SecureFileAccess`、`WorkspaceRegistry`、`InputPlan`、`InputFreeze` |
 | `workspace.input` | 输入清单、文件指纹和位置验证 | `InputManifest`、`FileFingerprint`、`SourceText` |
