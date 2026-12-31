@@ -10,6 +10,8 @@ import io.foliumprism.application.task.TaskSource.Item;
 import io.foliumprism.application.task.TaskSource.Plan;
 import io.foliumprism.application.task.TaskSource.Revision;
 import io.foliumprism.application.task.exception.TaskException;
+import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.workspace.exception.WorkspaceException;
 
 import java.io.IOException;
@@ -21,20 +23,18 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.Semaphore;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.*;
 import static io.foliumprism.api.task.enums.TaskCode.*;
 
 /**
- * 每个受信宿主共享一个协调器。登记、取消和生效决定使用同一把锁，耗时工作在锁外执行
+ * 同一会话的任务和结果由一个协调器管理。登记、取消和生效决定使用同一把锁，耗时工作在锁外执行
  * 只保留会话内回执与结果引用，不提供仓库准入或持久发布
  */
 public final class TaskCoordinator implements AutoCloseable {
 
-    private static final int MAX_IN_FLIGHT = 2;
     private static final Version EMPTY = new Version(0, null);
 
     private record Scope(UUID workspace, UUID key) {
@@ -50,20 +50,29 @@ public final class TaskCoordinator implements AutoCloseable {
     private final Map<UUID, TaskRun> runs = new HashMap<>();
     private final Map<Scope, AuthorizedVersion> versions = new HashMap<>();
     private final Set<Scope> uncertain = new HashSet<>();
-    private final Map<UUID, Integer> active = new HashMap<>();
-    private final Semaphore parser = new Semaphore(1, true);
-    private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1,
-            Thread.ofPlatform().inheritInheritableThreadLocals(false).daemon().name("prism-deadline").factory());
-    private long reservedMemory;
-    private long reservedTemp;
+    private final ExecutionResources resources;
+    private final boolean ownsResources;
     private boolean closed;
 
     /**
-     * 绑定宿主控制的输入和处理能力，禁止使用目标仓库提供的实现
+     * 独立宿主拥有并关闭自己的资源。禁止使用目标仓库提供的实现
      */
     public TaskCoordinator(TaskSource source) {
+        this(source, new ExecutionResources(ExecutionPolicy.defaults()), true);
+    }
+
+    /**
+     * 借用宿主的共享资源，关闭协调器只取消本会话的任务
+     * 同一工作区的结果和生效代次仍由原协调器维护
+     */
+    public TaskCoordinator(TaskSource source, ExecutionResources resources) {
+        this(source, resources, false);
+    }
+
+    private TaskCoordinator(TaskSource source, ExecutionResources resources, boolean ownsResources) {
         this.source = Objects.requireNonNull(source);
-        timer.setRemoveOnCancelPolicy(true);
+        this.resources = Objects.requireNonNull(resources);
+        this.ownsResources = ownsResources;
     }
 
     /**
@@ -92,13 +101,21 @@ public final class TaskCoordinator implements AutoCloseable {
     }
 
     /**
-     * 等待至任务终态。调用线程被中断时不改变任务的提交决定
+     * 等待至任务终态。正常完成后有界等待线程退出，已报告回收失败时直接返回回执
+     * 调用线程被中断时不改变任务的提交决定
      */
-    public synchronized TaskReceipt await(UUID workspace, UUID id) throws InterruptedException {
-        TaskRun run = find(workspace, id);
-        while (!run.state.terminal()) {
-            wait();
+    public TaskReceipt await(UUID workspace, UUID id) throws InterruptedException {
+        synchronized (this) {
+            TaskRun run = find(workspace, id);
+            while (!run.state.terminal()) {
+                wait();
+            }
+            // 回收超时已可见时立即返回，不能重复等待失去响应的工作
+            if (run.lease != null) {
+                return status(workspace, id);
+            }
         }
+        resources.awaitExit(id);
         return status(workspace, id);
     }
 
@@ -116,7 +133,7 @@ public final class TaskCoordinator implements AutoCloseable {
      */
     public synchronized void releaseReceipt(UUID workspace, UUID id) {
         TaskRun run = find(workspace, id);
-        if (!run.state.terminal() || run.thread != null) {
+        if (!run.state.terminal() || resources.isActive(id)) {
             throw new TaskException(INVALID_STATE);
         }
         runs.remove(id);
@@ -143,27 +160,32 @@ public final class TaskCoordinator implements AutoCloseable {
     }
 
     private UUID submit(AnalysisRequest request, UUID parent) {
-        if (closed) {
+        if (closed || resources.isClosed()) {
             throw new TaskException(INVALID_STATE);
         }
         Revision revision = authorize(request);
-        if (active.getOrDefault(request.workspaceId(), 0) >= MAX_IN_FLIGHT) {
-            throw new TaskException(BUSY);
-        }
         TaskRun run = new TaskRun(request, parent, revision, base(request, revision));
-        run.thread = Thread.ofVirtual().inheritInheritableThreadLocals(false)
-                .name("prism-task-" + run.id).unstarted(() -> execute(run));
-        runs.put(run.id, run);
-        active.merge(request.workspaceId(), 1, Integer::sum);
         try {
+            run.lease = resources.tryAdmit(request.workspaceId(), run.id, () -> execute(run),
+                    () -> stop(run, CANCELLED), () -> cleanupTimeout(run));
+            if (run.lease == null) {
+                throw new TaskException(BUSY);
+            }
+            runs.put(run.id, run);
             schedule(run, remaining(run), TIMEOUT);
-            run.thread.start();
+            run.lease.start();
+            return run.id;
         } catch (RuntimeException | Error failure) {
             runs.remove(run.id);
+            if (run.lease != null) {
+                run.lease.rollback();
+            }
             release(run);
-            throw failure;
+            if (failure instanceof Error || failure instanceof TaskException) {
+                throw failure;
+            }
+            throw new TaskException(resources.isClosed() ? INVALID_STATE : INTERNAL_ERROR);
         }
-        return run.id;
     }
 
     private TaskRun find(UUID workspace, UUID id) {
@@ -196,6 +218,9 @@ public final class TaskCoordinator implements AutoCloseable {
         if (run.stop != null) {
             throw new TaskException(run.stop);
         }
+        if (closed || resources.isClosed()) {
+            throw new TaskException(CANCELLED);
+        }
         if (remaining(run) <= 0) {
             throw new TaskException(TIMEOUT);
         }
@@ -212,7 +237,9 @@ public final class TaskCoordinator implements AutoCloseable {
         TaskCode failure = INTERNAL_ERROR;
         UUID result = null;
         try {
-            parser.acquire();
+            if (!run.lease.acquireProcessing(remaining(run))) {
+                throw new TaskException(TIMEOUT);
+            }
             try {
                 synchronized (this) {
                     check(run);
@@ -221,7 +248,7 @@ public final class TaskCoordinator implements AutoCloseable {
                 Plan plan = source.discover(run.attempt);
                 process(run, plan);
             } finally {
-                parser.release();
+                run.lease.releaseProcessing();
             }
             synchronized (this) {
                 check(run);
@@ -253,7 +280,7 @@ public final class TaskCoordinator implements AutoCloseable {
     }
 
     /**
-     * 提交决定和在途配额释放在同一临界区内完成，终态可见时可以安全地开始下一次尝试
+     * 提交与取消在同一临界区判断，宿主仍须确认线程退出后才能归还额度
      */
     private void complete(TaskRun run, UUID result, TaskCode failure) {
         if (failure == COMMIT_UNKNOWN) {
@@ -301,11 +328,9 @@ public final class TaskCoordinator implements AutoCloseable {
             long started;
             synchronized (this) {
                 check(run);
-                if (!run.reserve(item, reservedMemory, reservedTemp)) {
+                if (!run.reserve(item)) {
                     continue;
                 }
-                reservedMemory += item.memoryBytes();
-                reservedTemp += item.tempBytes();
                 started = System.nanoTime();
                 long module = moduleLimit(run) - run.moduleNanos.getOrDefault(item.moduleId(), 0L);
                 if (module < remaining(run)) {
@@ -392,57 +417,69 @@ public final class TaskCoordinator implements AutoCloseable {
         }
         // 已开始回调的旧定时器仍可能在等待本锁，不能让它终止下一阶段
         long alarm = ++run.alarm;
-        run.deadline = timer.schedule(() -> {
+        run.deadline = run.lease.schedule(() -> {
             synchronized (this) {
-                if (alarm == run.alarm) {
+                if (run.lease != null && alarm == run.alarm) {
                     stop(run, code);
                 }
             }
-        }, delay, TimeUnit.NANOSECONDS);
+        }, delay);
     }
 
     /**
      * 先禁止采纳后续贡献，再中断执行线程。宽限结束只报告回收失败，资源由实际退出路径释放
      */
-    private void stop(TaskRun run, TaskCode cause) {
-        if (run.state.terminal() || run.stop != null) {
+    private synchronized void stop(TaskRun run, TaskCode cause) {
+        if (run.lease == null || run.state.terminal() || run.stop != null) {
             return;
         }
         run.stop = cause;
         run.deadline.cancel(false);
-        run.deadline = timer.schedule(() -> {
-            synchronized (this) {
-                if (!run.state.terminal()) {
-                    run.enter(TaskStage.CLEANUP);
-                    run.fail(CLEANUP_TIMEOUT);
-                    notifyAll();
-                }
-            }
-        }, run.budget.limit(CLEANUP_MILLIS), TimeUnit.MILLISECONDS);
-        run.thread.interrupt();
+        try {
+            run.deadline = run.lease.schedule(() -> cleanupTimeout(run),
+                    TimeUnit.MILLISECONDS.toNanos(run.budget.limit(CLEANUP_MILLIS)));
+        } catch (RejectedExecutionException rejected) {
+            // 监控失效时拒绝采纳结果，仍须中断工作并保留它占用的额度
+            run.fail(INTERNAL_ERROR);
+            notifyAll();
+        } finally {
+            run.lease.interrupt();
+        }
+    }
+
+    private synchronized void cleanupTimeout(TaskRun run) {
+        if (run.lease != null && !run.state.terminal()) {
+            run.deadline.cancel(false);
+            run.enter(TaskStage.CLEANUP);
+            run.fail(CLEANUP_TIMEOUT);
+            notifyAll();
+        }
     }
 
     private void release(TaskRun run) {
         if (run.deadline != null) {
             run.deadline.cancel(false);
+            run.deadline = null;
         }
-        reservedMemory -= run.memoryBytes;
-        reservedTemp -= run.tempBytes;
-        active.compute(run.request.workspaceId(), (key, count) -> count == 1 ? null : count - 1);
+        run.lease = null;
         run.moduleNanos.clear();
-        run.thread = null;
-        run.deadline = null;
     }
 
     /**
-     * 禁止新任务并中断尚未提交的尝试。未退出的工作单元继续占用额度，不伪造回收成功
+     * 禁止新任务并取消本会话未提交的工作。等待自有资源退出时必须释放任务锁
      */
     @Override
-    public synchronized void close() {
-        if (!closed) {
+    public void close() {
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
             closed = true;
-            runs.values().forEach(run -> stop(run, CANCELLED));
-            timer.shutdown();
+            if (!ownsResources) {
+                runs.values().forEach(run -> stop(run, CANCELLED));
+                return;
+            }
         }
+        resources.close();
     }
 }

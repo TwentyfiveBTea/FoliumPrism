@@ -20,7 +20,7 @@ public enum TaskCode {
     UNSUPPORTED(FATAL, TASK, CHECK_ENVIRONMENT, false),
 
     /**
-     * 工作区在途任务已满
+     * 宿主或工作区的在途任务已满
      */
     BUSY(WARN, TASK, RETRY, true),
 

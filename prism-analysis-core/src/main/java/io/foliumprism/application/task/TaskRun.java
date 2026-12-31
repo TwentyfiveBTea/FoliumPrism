@@ -14,6 +14,7 @@ import io.foliumprism.application.task.TaskSource.Item;
 import io.foliumprism.application.task.TaskSource.Problem;
 import io.foliumprism.application.task.enums.InputKind;
 import io.foliumprism.application.task.exception.TaskException;
+import io.foliumprism.execution.ExecutionResources;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -52,7 +53,7 @@ final class TaskRun {
     private long stageStarted = createdNanos;
     private final Map<TaskStage, Long> stageNanos = new EnumMap<>(TaskStage.class);
     TaskCode stop;
-    Thread thread;
+    ExecutionResources.Lease lease;
     ScheduledFuture<?> deadline;
     long alarm;
     long memoryBytes;
@@ -101,7 +102,7 @@ final class TaskRun {
         enter(TaskStage.DISCOVERY);
     }
 
-    boolean reserve(Item item, long hostMemory, long hostTemp) {
+    boolean reserve(Item item) {
         ResourceLimit unit = item.kind() == InputKind.JAVA ? JAVA_BYTES : CONFIG_BYTES;
         if (!budget.fits(unit, 0, item.bytes())) {
             skip(item, FILE_LIMIT);
@@ -110,8 +111,7 @@ final class TaskRun {
         if (!budget.fits(INPUT_BYTES, inputBytes, item.bytes())
                 || !budget.fits(MEMORY_BYTES, memoryBytes, item.memoryBytes())
                 || !budget.fits(TEMP_BYTES, tempBytes, item.tempBytes())
-                || item.memoryBytes() > MEMORY_BYTES.maximum() - hostMemory
-                || item.tempBytes() > TEMP_BYTES.maximum() - hostTemp) {
+                || !lease.reserve(item.memoryBytes(), item.tempBytes())) {
             skip(item, RESOURCE_LIMIT);
             return false;
         }
