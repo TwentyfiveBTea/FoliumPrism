@@ -92,7 +92,8 @@ public final class StableIds {
             case "REPOSITORY" -> key.size() == 1 && isKey(key.getFirst());
             case "MODULE" -> key.size() == 3 && isId(key.getFirst(), "repository_")
                     && isKey(key.get(1)) && "main".equals(key.get(2));
-            case "FILE" -> key.size() == 2 && isId(key.getFirst(), "repository_") && relative(key.get(1));
+            case "FILE" -> key.size() == 2 && isId(key.getFirst(), "repository_")
+                    && key.get(1) instanceof String path && relative(path);
             default -> !key.isEmpty();
         };
         if (!valid) {
@@ -254,7 +255,8 @@ public final class StableIds {
         }
         for (Object item : generated) {
             if (!(item instanceof List<?> pair) || pair.size() != 2
-                    || !repositories.contains(pair.getFirst()) || !relative(pair.getLast())) {
+                    || !repositories.contains(pair.getFirst())
+                    || !(pair.getLast() instanceof String root) || !relative(root)) {
                 throw new IllegalArgumentException("无效的生成源码路径");
             }
         }
@@ -283,8 +285,11 @@ public final class StableIds {
         return value instanceof String key && KEY.matcher(key).matches();
     }
 
-    private static boolean relative(Object value) {
-        if (!(value instanceof String path) || path.contains("\\") || path.contains(":")
+    /**
+     * 仅校验规范仓内相对路径的字面形式，不提供访问授权
+     */
+    public static boolean relative(String path) {
+        if (path.contains("\\") || path.contains(":")
                 || path.codePoints().anyMatch(Character::isISOControl)) {
             return false;
         }
