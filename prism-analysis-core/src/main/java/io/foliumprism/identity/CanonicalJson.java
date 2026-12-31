@@ -14,6 +14,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.math.BigInteger;
+import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.security.DigestOutputStream;
@@ -85,6 +86,41 @@ public final class CanonicalJson {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         encode(value, output);
         return output.toByteArray();
+    }
+
+    /**
+     * 统计规范负载长度，达到上限仍允许完整写入，超出立即停止并返回负一
+     * 仅使用编码器的流式缓冲区，不为计量分配整份文档副本
+     */
+    public static long sizeWithin(Object value, long limit) {
+        class Counter extends OutputStream {
+
+            private long size;
+
+            @Override
+            public void write(int value) {
+                count(1);
+            }
+
+            @Override
+            public void write(byte[] bytes, int offset, int length) {
+                count(length);
+            }
+
+            private void count(int length) {
+                if (length > limit - size) {
+                    throw new BufferOverflowException();
+                }
+                size += length;
+            }
+        }
+        Counter counter = new Counter();
+        try {
+            encode(value, counter);
+            return counter.size;
+        } catch (BufferOverflowException exceeded) {
+            return -1;
+        }
     }
 
     /**

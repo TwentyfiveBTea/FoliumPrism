@@ -28,6 +28,10 @@ class CanonicalJsonTest {
                 {"a":{"Z":"\\"\\\\/","z":"\\b\\f\\t\\r\\n\\u000f\\u001a"},"🧭":[true,false,null,"é","é"],\
                 "\ue000":[9007199254740991,-9007199254740991]}""";
         assertArrayEquals(expected.getBytes(UTF_8), CanonicalJson.bytes(data));
+        int length = expected.getBytes(UTF_8).length;
+        assertEquals(length, CanonicalJson.sizeWithin(data, length));
+        assertEquals(-1, CanonicalJson.sizeWithin(data, length - 1));
+        assertEquals(-1, CanonicalJson.sizeWithin(List.of("x".repeat(64 * 1024)), 1024));
     }
 
     @Test
