@@ -1,0 +1,163 @@
+package io.foliumprism.workspace.discovery;
+
+import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.workspace.discovery.DiscoveryResult.File;
+import io.foliumprism.workspace.discovery.DiscoveryResult.Project;
+import io.foliumprism.workspace.discovery.DiscoveryResult.Skipped;
+import io.foliumprism.workspace.enums.DiscoveryReason;
+import io.foliumprism.workspace.enums.Inclusion;
+import io.foliumprism.workspace.exception.WorkspaceException;
+import io.foliumprism.workspace.policy.DisclosurePolicy;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+
+import static io.foliumprism.api.task.enums.ResourceLimit.*;
+import static io.foliumprism.workspace.enums.DiscoveryReason.*;
+import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.LIMIT_EXCEEDED;
+
+/**
+ * 每次枚举独享的有界清单。先核预算再纳入，达到全局上限立即停止目录流
+ */
+public final class DiscoveryInventory {
+
+    // 每个候选按名称的 UTF-16 长度和固定管理开销保守预留，额外计入保留的完整相对路径
+    private static final int ENTRY_OVERHEAD_BYTES = 128;
+
+    private final List<Project> projects = new ArrayList<>();
+    private final List<File> files = new ArrayList<>();
+    private final List<Skipped> skipped = new ArrayList<>();
+    private final Map<DiscoveryReason, Integer> counts = new EnumMap<>(DiscoveryReason.class);
+    private final TaskBudget budget;
+    private final Progress progress;
+    private int entries;
+    private long bytes;
+    private long memory;
+    private Project project;
+    private boolean stopped;
+
+    /**
+     * 每次打开下一项前检查取消和权限，同时上报已处理统计。回调不得执行文件访问
+     */
+    @FunctionalInterface
+    public interface Progress {
+
+        void check(int enumerated, int included);
+
+        default boolean reserve(long bytes) {
+            return true;
+        }
+    }
+
+    public DiscoveryInventory(TaskBudget budget, Progress progress) {
+        this.budget = budget;
+        this.progress = progress;
+    }
+
+    public void begin(String key, String module, Path sourceRoot) {
+        project = new Project(projects.size() + 1, key, module, relative(sourceRoot));
+        projects.add(project);
+    }
+
+    public void check() {
+        progress.check(entries, files.size());
+    }
+
+    private boolean reserve(String text) {
+        long required = ENTRY_OVERHEAD_BYTES + (long) Character.BYTES * text.length();
+        if (!budget.fits(MEMORY_BYTES, memory, required) || !progress.reserve(required)) {
+            return false;
+        }
+        memory += required;
+        return true;
+    }
+
+    public void visit(String name) throws WorkspaceException {
+        check();
+        if (!budget.fits(ENTRIES, entries, 1)) {
+            stop(ENTRY_COUNT);
+        }
+        entries++;
+        if (!reserve(name)) {
+            stop(MEMORY);
+        }
+    }
+
+    public File include(Path path, Inclusion rule, long size) throws WorkspaceException {
+        boolean javaSource = rule == Inclusion.JAVA || rule == Inclusion.GENERATED_JAVA;
+        if (!budget.fits(javaSource ? JAVA_BYTES : CONFIG_BYTES, 0, size)) {
+            skip(path, FILE_SIZE);
+            return null;
+        }
+        if (!budget.fits(FILES, files.size(), 1)) {
+            stop(FILE_COUNT);
+        }
+        if (!budget.fits(INPUT_BYTES, bytes, size)) {
+            stop(INPUT_SIZE);
+        }
+        String name = relative(path);
+        if (!reserve(name)) {
+            stop(MEMORY);
+        }
+        File file = new File(project, name, rule, size);
+        files.add(file);
+        bytes += size;
+        return file;
+    }
+
+    /**
+     * 复核期间清除失去绑定的项目，缺口仍保留原来的范围归属
+     */
+    public void discardProject(int index) {
+        Project removed = projects.get(index);
+        files.removeIf(file -> {
+            if (file.project().equals(removed)) {
+                bytes -= file.bytes();
+                return true;
+            }
+            return false;
+        });
+        skip(removed, null, MISSING);
+    }
+
+    private void stop(DiscoveryReason reason) throws WorkspaceException {
+        skip(null, reason);
+        stopped = true;
+        throw new WorkspaceException(LIMIT_EXCEEDED);
+    }
+
+    public boolean stopped() {
+        return stopped;
+    }
+
+    public void skip(Path path, DiscoveryReason reason) {
+        skip(project, path, reason);
+    }
+
+    private void skip(Project owner, Path path, DiscoveryReason reason) {
+        counts.merge(reason, 1, Integer::sum);
+        if (skipped.size() < budget.limit(DIAGNOSTICS)) {
+            String name = path == null || reason == RESTRICTED ? null : relative(path);
+            if (name == null || reserve(name)) {
+                skipped.add(new Skipped(owner, name != null && DisclosurePolicy.sensitive(name) ? null : name, reason));
+            }
+        }
+    }
+
+    private static String relative(Path path) {
+        return path.toString().replace(java.io.File.separatorChar, '/');
+    }
+
+    public DiscoveryResult finish(int excludedRepositories) {
+        check();
+        files.sort(Comparator.comparingInt((File file) -> file.project().index()).thenComparing(File::path));
+        skipped.sort(Comparator.comparingInt((Skipped item) -> item.project().index())
+                .thenComparing(Skipped::path, Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparing(Skipped::reason));
+        return new DiscoveryResult(projects, files, skipped, counts, entries, bytes, excludedRepositories);
+    }
+}
