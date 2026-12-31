@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Stream;
 
+import static io.foliumprism.api.task.enums.ResourceLimit.CLEANUP_MILLIS;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
@@ -112,17 +113,74 @@ public final class ProbeProcess {
             } catch (IOException e) {
                 throw new IOException("无法启动工作进程");
             }
+            return communicate(child, timeout);
+        }
+    }
+
+    /**
+     * 接管已启动的进程，通信失败时只向宿主返回脱敏后的错误
+     */
+    static String communicate(Process child, Duration timeout) throws IOException, InterruptedException {
+        try (Communication communication = new Communication(child)) {
+            return communication.awaitResponse(timeout);
+        }
+    }
+
+    /**
+     * 请求中断并强制结束仍在运行的进程，以解除管道读取阻塞
+     * 结果就绪时线程可能尚未退出，进程和通信线程共享同一回收宽限
+     */
+    private static final class Communication implements AutoCloseable {
+
+        private final Process child;
+        private Thread thread;
+
+        private Communication(Process child) {
+            this.child = child;
+        }
+
+        private String awaitResponse(Duration timeout) throws IOException, InterruptedException {
+            FutureTask<String> work = new FutureTask<>(() -> receive(child));
+            thread = ExecutionResources.communicationThread(work);
+            thread.start();
             try {
-                FutureTask<String> work = new FutureTask<>(() -> receive(child));
-                Thread.startVirtualThread(work);
-                return work.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+                return work.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
             } catch (TimeoutException e) {
                 throw new IOException("工作进程自检超时", e);
             } catch (ExecutionException e) {
                 throw new IOException("工作进程自检失败");
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLEANUP_MILLIS.maximum());
+            if (thread != null) {
+                thread.interrupt();
+            }
+            if (child.isAlive()) {
+                child.destroyForcibly();
+            }
+            boolean interrupted = false;
+            try {
+                while (child.isAlive() || (thread != null && thread.isAlive())) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) {
+                        throw new IOException("工作进程自检回收超时");
+                    }
+                    try {
+                        if (child.isAlive()) {
+                            child.waitFor(remaining, TimeUnit.NANOSECONDS);
+                        } else if (thread != null) {
+                            thread.join(Duration.ofNanos(remaining));
+                        }
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
             } finally {
-                if (child.isAlive()) {
-                    child.destroyForcibly().waitFor();
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
                 }
             }
         }
@@ -153,12 +211,16 @@ public final class ProbeProcess {
         }
     }
 
+    /**
+     * 读写和等待进程退出都在受同一时限约束的通信线程内执行
+     */
     private static String receive(Process child) throws IOException, InterruptedException {
-        try (OutputStream request = child.getOutputStream()) {
-            request.write("{\"op\":\"probe\"}\n".getBytes(UTF_8));
-        }
         byte[] bytes;
-        try (InputStream response = child.getInputStream()) {
+        InputStream errors = child.getErrorStream();
+        try (errors; InputStream response = child.getInputStream()) {
+            try (OutputStream request = child.getOutputStream()) {
+                request.write("{\"op\":\"probe\"}\n".getBytes(UTF_8));
+            }
             bytes = response.readNBytes(MAX_RESPONSE_BYTES + 1);
         }
         if (bytes.length > MAX_RESPONSE_BYTES || child.waitFor() != 0) {
