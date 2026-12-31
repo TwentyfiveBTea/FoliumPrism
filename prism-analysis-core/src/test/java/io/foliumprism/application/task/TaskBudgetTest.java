@@ -17,6 +17,9 @@ class TaskBudgetTest {
         assertEquals(128 * 1024, defaults.limit(WORKSPACE_BYTES));
         assertEquals(128 * 1024 * 1024, defaults.limit(INPUT_BYTES));
         assertEquals(10_000, defaults.limit(FILES));
+        assertEquals(16, defaults.limit(REPOSITORIES));
+        assertEquals(32, defaults.limit(DIRECTORY_DEPTH));
+        assertEquals(100_000, defaults.limit(ENTRIES));
         assertEquals(300_000, defaults.limit(TASK_MILLIS));
         assertEquals(90_000, defaults.limit(MODULE_MILLIS));
         assertEquals(5_000, defaults.limit(DIAGNOSTICS));

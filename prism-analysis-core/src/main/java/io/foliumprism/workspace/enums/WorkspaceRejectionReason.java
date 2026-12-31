@@ -6,6 +6,21 @@ package io.foliumprism.workspace.enums;
 public enum WorkspaceRejectionReason {
 
     /**
+     * 工作区描述或来源组合不合法
+     */
+    INVALID_INPUT,
+
+    /**
+     * 请求的仓库或生成源码未获本次宿主授权
+     */
+    DENIED,
+
+    /**
+     * 请求的最终产物位置已存在，禁止覆盖
+     */
+    OUTPUT_EXISTS,
+
+    /**
      * 当前平台、文件系统或本机接口无法提供所需的安全读取能力
      */
     UNSUPPORTED,

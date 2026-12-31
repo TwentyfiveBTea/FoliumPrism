@@ -6,6 +6,21 @@ package io.foliumprism.api.task.enums;
 public enum ResourceLimit {
 
     /**
+     * 单次选择的项目根目录数量
+     */
+    REPOSITORIES(16),
+
+    /**
+     * 从仓库根起计算的目录层数
+     */
+    DIRECTORY_DEPTH(32),
+
+    /**
+     * 发现期间实际枚举的目录项数量，含随后被排除的项
+     */
+    ENTRIES(100_000),
+
+    /**
      * 工作区描述字节数
      */
     WORKSPACE_BYTES(128 * 1024),
