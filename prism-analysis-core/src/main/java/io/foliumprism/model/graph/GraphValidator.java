@@ -15,7 +15,6 @@ import io.foliumprism.model.entity.Condition;
 import io.foliumprism.model.entity.Entity;
 import io.foliumprism.model.entity.enums.AddressKind;
 import io.foliumprism.model.entity.enums.EntityKind;
-import io.foliumprism.model.entity.enums.MethodMode;
 import io.foliumprism.model.evidence.SourceEvidence;
 import io.foliumprism.model.evidence.enums.EvidenceOrigin;
 import io.foliumprism.model.relation.Relation;
@@ -138,9 +137,10 @@ final class GraphValidator {
                 Entity parent = entity.kind() == FEIGN_REQUEST ? entity(entity.clientId(), FEIGN_CLIENT)
                         : entity(entity.controllerId(), CONTROLLER);
                 Symbol declaration = require(parent.ownerId(), Symbol.class);
+                String type = declaration.owner().equals("<default>") ? declaration.name()
+                        : declaration.owner() + "." + declaration.name();
                 expect(owner.kind() == SymbolKind.METHOD && declaration.fileId().equals(owner.fileId())
-                        && declaration.moduleId().equals(owner.moduleId())
-                        && owner.owner().equals(declaration.owner() + "." + declaration.name()));
+                        && declaration.moduleId().equals(owner.moduleId()) && owner.owner().equals(type));
                 if (entity.kind() == HTTP_ENDPOINT) {
                     expect(parent.serviceId().equals(entity.serviceId()));
                 }
@@ -248,7 +248,7 @@ final class GraphValidator {
             case HTTP_MATCH -> {
                 Entity request = entity(subject, FEIGN_REQUEST);
                 expect(owners.contains(subject) || owners.contains(request.ownerId()));
-                expect(decision.state() != RESOLVED || known(request));
+                expect(decision.state() != RESOLVED || !request.uncertain());
                 services = targetServices(decision, basis);
             }
             default -> throw new IllegalArgumentException("结构关系无需候选判定");
@@ -293,15 +293,11 @@ final class GraphValidator {
                 expect(owners.contains(target) || owners.contains(endpoint.ownerId()));
                 if (reachable) {
                     expect(services.contains(endpoint.serviceId()));
-                    expect(decision.state() != RESOLVED || known(endpoint));
+                    expect(decision.state() != RESOLVED || !endpoint.uncertain());
                 }
             }
             default -> throw new IllegalArgumentException("选项没有对应谓词");
         }
-    }
-
-    private static boolean known(Entity entity) {
-        return entity.methods().mode() != MethodMode.UNKNOWN && entity.conditions().stream().allMatch(Condition::known);
     }
 
     /**

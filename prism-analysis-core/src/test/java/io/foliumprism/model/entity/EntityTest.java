@@ -75,6 +75,37 @@ class EntityTest {
     }
 
     @Test
+    void endpointAndRequestKeepExactSegmentsWithoutChangingTheSlot() {
+        Entity endpoint = Entity.endpoint(METHOD, SLOT, OWNER, SERVICE, HttpMethods.of("GET"),
+                List.of("/products/", "/{sku}/"), List.of());
+        Entity request = Entity.request(METHOD, SLOT, OWNER, "products", HttpMethods.of("GET"),
+                List.of("/products", "{id}/"), List.of());
+        Entity changed = Entity.endpoint(METHOD, SLOT, OWNER, SERVICE, HttpMethods.unknown(),
+                List.of("/products", "{sku}"), List.of(new Condition("HEADER", "EQ", null, false, EVIDENCE)));
+        assertEquals(List.of("products", "{}", ""), endpoint.segments());
+        assertEquals("/products/{sku}/", endpoint.fullPath());
+        assertEquals(endpoint.segments(), request.segments());
+        assertFalse(endpoint.uncertain());
+        assertTrue(changed.uncertain());
+        assertEquals("/products/{sku}", changed.fullPath());
+        assertNotEquals(endpoint.segments(), changed.segments());
+        assertEquals(endpoint.id(WORKSPACE), changed.id(WORKSPACE));
+        assertNotEquals(endpoint.data(), changed.data());
+    }
+
+    @Test
+    void unknownPrefixNeverProjectsAnUnqualifiedMethodPath() {
+        Condition unknown = new Condition("PATH", "DYNAMIC", null, false, EVIDENCE);
+        Entity endpoint = Entity.endpoint(METHOD, SLOT, OWNER, SERVICE, HttpMethods.any(),
+                List.of("", "/{sku}"), List.of(unknown));
+        assertTrue(endpoint.uncertain());
+        assertNull(endpoint.fullPath());
+        assertTrue(endpoint.segments().isEmpty());
+        assertEquals(List.of(unknown), endpoint.conditions());
+        assertEquals(List.of("", "/{sku}"), endpoint.pathParts());
+    }
+
+    @Test
     void mappingEditsChangeContentsWithoutChangingSlotIdentity() {
         Entity client = Entity.client(OWNER, SLOT, "products", "/products", List.of());
         String id = client.id(WORKSPACE);

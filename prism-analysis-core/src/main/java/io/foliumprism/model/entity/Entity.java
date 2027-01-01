@@ -4,6 +4,7 @@ import io.foliumprism.identity.CanonicalJson;
 import io.foliumprism.model.Fact;
 import io.foliumprism.model.entity.enums.AddressKind;
 import io.foliumprism.model.entity.enums.EntityKind;
+import io.foliumprism.model.entity.enums.MethodMode;
 import io.foliumprism.model.enums.RecordType;
 import io.foliumprism.workspace.policy.DisclosurePolicy;
 
@@ -24,7 +25,8 @@ public final class Entity implements Fact {
 
     private static final Pattern NAME = Pattern.compile("[\\p{L}\\p{N}_$.-]+");
     private static final Pattern VARIABLE = Pattern.compile("\\{[\\p{L}\\p{N}_.-]+}");
-    private static final Pattern LITERAL = Pattern.compile("[\\p{L}\\p{N}_.~-]*");
+    private static final Pattern LITERAL = Pattern.compile("[\\p{L}\\p{N}_.~%-]*");
+    private static final Pattern INVALID_ESCAPE = Pattern.compile("%(?![a-fA-F0-9]{2})");
 
     private final EntityKind kind;
     private final String ownerId;
@@ -124,16 +126,26 @@ public final class Entity implements Fact {
     }
 
     private static String path(String part) {
-        if (part.contains("//")) {
-            throw new IllegalArgumentException("路径片段不能携带主机或空段");
+        if (!permittedPath(part)) {
+            throw new IllegalArgumentException("路径片段含未获准的内容");
+        }
+        return part;
+    }
+
+    /**
+     * 保留内部空段和百分号编码原貌。拒绝网络路径、相对跳转和不在静态子集内的段
+     */
+    static boolean permittedPath(String part) {
+        if (part.startsWith("//") || INVALID_ESCAPE.matcher(part).find()) {
+            return false;
         }
         for (String segment : part.split("/", -1)) {
             if (".".equals(segment) || "..".equals(segment)
                     || !LITERAL.matcher(segment).matches() && !VARIABLE.matcher(segment).matches()) {
-                throw new IllegalArgumentException("路径片段含未获准的内容");
+                return false;
             }
         }
-        return part;
+        return true;
     }
 
     public EntityKind kind() {
@@ -181,11 +193,44 @@ public final class Entity implements Fact {
     }
 
     /**
-     * 模板参数保留在原始片段，比较视图忽略参数名。该视图不构成匹配判定
+     * 请求或端点的静态映射是否存在未知项，包括不能披露的限制
+     */
+    public boolean uncertain() {
+        return mapping != null && (methods().mode() == MethodMode.UNKNOWN
+                || conditions().stream().anyMatch(condition -> !condition.known()));
+    }
+
+    /**
+     * 按声明顺序组合路径。只在片段接缝增减一个分隔符，未声明路径时取根路径
+     *
+     * @return 保留原变量名的路径，无映射或任一片段未知时返回 null
+     */
+    public String fullPath() {
+        if (mapping == null || conditions().stream().anyMatch(condition ->
+                "PATH".equals(condition.dimension()) && !condition.known())) {
+            return null;
+        }
+        StringBuilder result = new StringBuilder();
+        for (String part : pathParts()) {
+            if (part.isEmpty()) {
+                continue;
+            }
+            boolean slash = !result.isEmpty() && result.charAt(result.length() - 1) == '/';
+            if (!slash && !part.startsWith("/")) {
+                result.append('/');
+            }
+            result.append(part, slash && part.startsWith("/") ? 1 : 0, part.length());
+        }
+        return result.isEmpty() ? "/" : result.toString();
+    }
+
+    /**
+     * 比较视图仅忽略完整模板段的变量名，保留内部空段和尾斜杠
+     * 没有已知路径时返回空列表，该视图不构成匹配判定
      */
     public List<String> segments() {
-        return pathParts().stream().flatMap(part -> Arrays.stream(part.split("/")))
-                .filter(segment -> !segment.isEmpty())
+        String path = fullPath();
+        return path == null ? List.of() : Arrays.stream(path.substring(1).split("/", -1))
                 .map(segment -> VARIABLE.matcher(segment).matches() ? "{}" : segment).toList();
     }
 
