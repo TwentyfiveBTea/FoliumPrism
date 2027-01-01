@@ -24,16 +24,18 @@ compiler = ["xcrun", "clang", "-arch", "arm64", "-Wall", "-Wextra", "-Werror"]
 
 
 def package_runtime(contents):
-    # 仅使用本项目本轮 verify 分装的四个协议依赖，禁止把宿主或用户类路径带给 Worker
+    # 仅使用本轮 verify 分装的协议与配置解析依赖，禁止把宿主或用户类路径带给 Worker
     target = contents / "Resources/worker/lib"
     target.mkdir(parents=True)
-    for name in ("prism-analysis-worker", "jackson-annotations", "jackson-core", "jackson-databind"):
+    for name in ("prism-analysis-worker", "jackson-annotations", "jackson-core", "jackson-databind", "snakeyaml-engine"):
         jar, = libraries.glob(name + "-*.jar")
         if jar.is_symlink() or not jar.is_file():
             raise RuntimeError("分装文件异常")
         shutil.copyfile(jar, target / ("worker.jar" if name == "prism-analysis-worker" else name + ".jar"))
     with zipfile.ZipFile(target / "worker.jar") as worker:
         worker.getinfo("io/foliumprism/worker/protocol/WorkerMain.class")
+    with zipfile.ZipFile(target / "snakeyaml-engine.jar") as yaml:
+        yaml.getinfo("org/snakeyaml/engine/v2/api/lowlevel/Parse.class")
     jdk = Path(subprocess.check_output(["/usr/libexec/java_home", "-v", "21"], text=True).strip())
     runtime = contents / "Runtime/Contents/Home"
     runtime.parent.mkdir(parents=True)
@@ -87,15 +89,36 @@ def prepare_host(libs, host, digest):
 
 def check_supervisor(location, worker, probe):
     jdk = Path(subprocess.check_output(["/usr/libexec/java_home", "-v", "21"], text=True).strip())
-    authority = tests.parents[4] / "prism-analysis-core/src/test/java/io/foliumprism/application/task/ControlledSource.java"
+    core = tests.parents[4] / "prism-analysis-core/src/test"
+    sources = core / "java/io/foliumprism"
     # 按生产启动器约定在宿主 lib 旁放置固定应用，使合法往返复用完整启动及验签路径
     host = prepare_host(libraries.parents[1] / "lib", location / "lib", worker[1])
     with tempfile.TemporaryDirectory(dir=location) as classes:
+        # 只把固定语料的原始输入放到临时测试宿主，不打包预期答案或其他测试资源
+        inputs = Path("corpus/e01-mini-v1/input")
+        shutil.copytree(core / "resources" / inputs, Path(classes) / inputs)
         subprocess.run([jdk / "bin/javac", "-encoding", "UTF-8", "-proc:none", "-cp", host / "*",
-                        "-d", classes, authority, tests / "WorkerTrial.java"], check=True)
-        subprocess.run([jdk / "bin/java", "-Djava.io.tmpdir=" + classes, "-cp", classes + ":" + str(host / "*"),
-                        "io.foliumprism.execution.platform.macos.WorkerTrial", *worker, *probe],
-                       timeout=90, check=True)
+                        "-d", classes, sources / "application/task/ControlledSource.java",
+                        sources / "corpus/E01Corpus.java", tests / "WorkerTrial.java"], check=True)
+        # 多组双仓任务逐个重新验签、启动与回收，外层等待不改变单任务和进程预算
+        trial = subprocess.run([jdk / "bin/java", "-Djava.io.tmpdir=" + classes, "-cp", classes + ":" + str(host / "*"),
+                                "io.foliumprism.execution.platform.macos.WorkerTrial", *worker, *probe],
+                               timeout=180, capture_output=True, text=True)
+        report_supervisor(trial)
+
+
+def report_supervisor(trial):
+    if any(marker in stream for stream in (trial.stdout, trial.stderr)
+           for marker in ("synthetic_", "catalog.password")):
+        raise RuntimeError("宿主输出含有虚构敏感值")
+    if trial.returncode:
+        # 仅传递测试宿主的失败位置，不回显含本地路径或异常原文的错误流
+        print("受限联验宿主退出码", trial.returncode, "WorkerTrial.java 行号",
+              re.findall(r"\(WorkerTrial\.java:(\d+)\)", trial.stderr), flush=True)
+    trial.check_returncode()
+    if trial.stdout.splitlines().count("受限配置样例复核通过") != 1:
+        raise RuntimeError("缺少受限配置复核结果")
+    print(trial.stdout, end="", flush=True)
 
 
 @contextmanager

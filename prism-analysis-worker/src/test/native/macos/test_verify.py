@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -16,6 +17,29 @@ class NativeTrialTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
 
+    def test_signed_worker_packages_only_protocol_and_config_dependencies(self):
+        for name in ("prism-analysis-worker", "jackson-annotations", "jackson-core", "jackson-databind",
+                     "snakeyaml-engine", "unexpected"):
+            with zipfile.ZipFile(self.root / (name + "-trial.jar"), "w") as jar:
+                if name == "prism-analysis-worker":
+                    jar.writestr("io/foliumprism/worker/protocol/WorkerMain.class", b"")
+                if name == "snakeyaml-engine":
+                    jar.writestr("org/snakeyaml/engine/v2/api/lowlevel/Parse.class", b"")
+        with patch.object(verify, "libraries", self.root), patch("subprocess.check_output", return_value="/jdk"), \
+                patch("subprocess.run"):
+            verify.package_runtime(self.root / "app")
+            packed = self.root / "app/Resources/worker/lib"
+            self.assertEqual({"worker.jar", "jackson-annotations.jar", "jackson-core.jar", "jackson-databind.jar",
+                              "snakeyaml-engine.jar"}, {jar.name for jar in packed.iterdir()})
+            yaml = self.root / "snakeyaml-engine-trial.jar"
+            with zipfile.ZipFile(yaml, "w"):
+                pass
+            with self.assertRaises(KeyError):
+                verify.package_runtime(self.root / "incomplete")
+            yaml.unlink()
+            with self.assertRaises(ValueError):
+                verify.package_runtime(self.root / "missing")
+
     def test_only_trial_copy_carries_the_build_digest(self):
         libraries = self.root / "distribution"
         libraries.mkdir()
@@ -33,6 +57,20 @@ class NativeTrialTest(unittest.TestCase):
             verify.prepare_host(host, self.root / "second", digest)
         with self.assertRaises(ValueError):
             verify.prepare_host(libraries, self.root / "invalid", "bad")
+
+    def test_supervisor_requires_config_checks_and_never_forwards_synthetic_secrets(self):
+        passed = "受限配置样例复核通过\n"
+        with patch("builtins.print") as report:
+            for out, err in (("", ""), (passed + "synthetic_secret", ""), (passed, "synthetic_source_first")):
+                with self.assertRaises(RuntimeError):
+                    verify.report_supervisor(subprocess.CompletedProcess([], 0, out, err))
+            report.assert_not_called()
+            verify.report_supervisor(subprocess.CompletedProcess([], 0, passed, ""))
+            report.assert_called_once()
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify.report_supervisor(subprocess.CompletedProcess([], 1, passed, "private path (WorkerTrial.java:51)"))
+            self.assertIn("51", str(report.call_args))
+            self.assertNotIn("private path", str(report.call_args))
 
     def test_reuse_existing_container_only_creates_a_private_ephemeral_subdirectory(self):
         container = self.root / "Container"

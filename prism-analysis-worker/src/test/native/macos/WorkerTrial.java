@@ -2,11 +2,13 @@ package io.foliumprism.execution.platform.macos;
 
 import io.foliumprism.api.task.AnalysisRequest;
 import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.api.task.TaskReceipt;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.api.task.enums.TaskState;
 import io.foliumprism.application.task.ControlledSource;
 import io.foliumprism.application.task.TaskCoordinator;
 import io.foliumprism.application.task.exception.TaskException;
+import io.foliumprism.corpus.E01Corpus;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.WorkerProcess;
 import io.foliumprism.execution.exception.WorkerException;
@@ -15,12 +17,21 @@ import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
 import io.foliumprism.identity.CanonicalJson;
+import io.foliumprism.model.Configuration;
+import io.foliumprism.model.SemanticRecord;
+import io.foliumprism.model.SourceFile;
+import io.foliumprism.model.enums.RecordType;
+import io.foliumprism.model.evidence.SourceEvidence;
+import io.foliumprism.model.evidence.enums.EvidenceOrigin;
+import io.foliumprism.model.graph.SemanticGraph;
 import io.foliumprism.workspace.access.DiscoveryPlan;
 import io.foliumprism.workspace.access.OutputPlan;
 import io.foliumprism.workspace.access.WorkspaceRegistry;
 import io.foliumprism.workspace.configuration.WorkspaceRequest;
+import io.foliumprism.workspace.enums.ProjectionState;
 import io.foliumprism.workspace.input.InputManifest;
 import io.foliumprism.workspace.policy.DiscoveryPolicy;
+import io.foliumprism.workspace.project.ProjectIndex;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -43,6 +54,8 @@ public final class WorkerTrial {
     private static final long GRACE_NANOS = TimeUnit.SECONDS.toNanos(2);
     private static final long TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(20);
     private static final long MAX_RSS_BYTES = 1024L * 1024 * 1024;
+    private static final String PRIVATE_CONFIG = "# synthetic_comment\r\n"
+            + "spring.application.name=${catalog.password:synthetic_secret}\r\ntoken=synthetic_token\r\n";
     private volatile Process child;
     private volatile boolean verified;
     private long previous;
@@ -82,11 +95,133 @@ public final class WorkerTrial {
             new WorkerTrial().reject(host, Path.of(args[2]), args[3], TaskCode.RESOURCE_LIMIT);
             // 压力停止后在同一宿主重新获取独占许可，仍只派发固定的虚构输入
             verifyProject(host, Files.createTempDirectory("fixture-").toRealPath());
+            verifyConfigurations(host);
         }
         if (!host.isTerminated()) {
             throw new AssertionError("正式进程资源仍被占用");
         }
         System.out.println(MacOsWorker.POLICY + " 本地签名、模块往返、异常停止及许可回收通过");
+    }
+
+    /**
+     * 对照公开样例的输入身份和证据。由受限进程提取字段，不给宿主预置配置投影
+     */
+    private static void verifyConfigurations(ExecutionResources host) throws Exception {
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource(), host)) {
+            ProjectIndex baseline = analyze(tasks, "F01");
+            ProjectIndex automatic = analyze(tasks, "F01-auto");
+            SemanticRecord bound = baseline.services("local", "products").getFirst();
+            SemanticRecord inferred = automatic.services("local", "products").getFirst();
+            String boundId = "40c534a49ee9dcce1a0bab083f57355155242219cdaec1b40aaecf21a9e61a82";
+            String automaticId = "9538e6379a94c14476d837fcb2c32276c940648fa6aa2e7a77d04968df59406e";
+            if (!baseline.graph().version().inputId().equals(boundId)
+                    || !automatic.graph().version().inputId().equals(automaticId)
+                    || !bound.id().equals(inferred.id())
+                    || !bound.revision().semanticHash().equals(inferred.revision().semanticHash())
+                    || bound.revision().basisHash().equals(inferred.revision().basisHash())
+                    || baseline.graph().sources(bound.id()).size() != 2
+                    || baseline.graph().sources(bound.id()).stream()
+                    .noneMatch(row -> ((SourceEvidence) row.fact()).origin() == EvidenceOrigin.MANUAL)) {
+                throw new AssertionError("撤销人工绑定后输入身份、服务语义或依据修订不符");
+            }
+            verifyEvidence(automatic, "application.properties", 0, 32);
+            verifyEvidence(analyze(tasks, "F16"), "application.yaml", 29, 43);
+            for (String scenario : List.of("F16-conflict", "F16-overlay", "F12", "F04-config", "S03-default")) {
+                ProjectIndex index = analyze(tasks, scenario);
+                SemanticGraph graph = index.graph();
+                if (graph.count(RecordType.SERVICE) != 2 || !index.services("local", "products").isEmpty()
+                        || !index.services("local", "catalog").isEmpty()
+                        || !graph.diagnosticCounts().containsKey(TaskCode.UNKNOWN_SERVICE)) {
+                    throw new AssertionError(scenario + " 未保留服务身份缺口");
+                }
+                if (scenario.equals("F16-conflict")
+                        && !graph.diagnosticCounts().containsKey(TaskCode.BINDING_CONFLICT)) {
+                    throw new AssertionError("未报告同级配置冲突");
+                }
+                if (scenario.equals("F04-config") && !graph.diagnosticCounts().containsKey(TaskCode.MISSING_CONFIG)) {
+                    throw new AssertionError("缺少配置引用的未解诊断");
+                }
+                List<ProjectionState> states = graph.records(RecordType.CONFIG).stream()
+                        .map(row -> (Configuration) row.fact()).filter(config -> config.fileId() != null)
+                        .map(Configuration::state).toList();
+                List<ProjectionState> expected = switch (scenario) {
+                    case "F16-conflict" -> List.of(ProjectionState.CONFLICT, ProjectionState.CONFLICT);
+                    case "F04-config" -> List.of(ProjectionState.UNKNOWN);
+                    case "S03-default" -> List.of(ProjectionState.RESTRICTED);
+                    default -> List.of();
+                };
+                if (!states.equals(expected)) {
+                    throw new AssertionError(scenario + " 文件配置状态不符");
+                }
+            }
+        }
+        System.out.println("受限配置样例复核通过");
+    }
+
+    private static void verifyEvidence(ProjectIndex index, String filename, int start, int end) {
+        SemanticGraph graph = index.graph();
+        List<SemanticRecord> products = index.services("local", "products");
+        List<SemanticRecord> sources = graph.sources(products.getFirst().id());
+        SourceEvidence source = (SourceEvidence) sources.getFirst().fact();
+        if (products.size() != 1 || sources.size() != 1 || source.origin() != EvidenceOrigin.CONFIG
+                || source.range().startUtf16() != start || source.range().endUtf16() != end
+                || !((SourceFile) graph.get(source.fileId()).fact()).path().equals("src/main/resources/" + filename)) {
+            throw new AssertionError("自动服务名来源或定位不符");
+        }
+    }
+
+    /**
+     * 每个场景独占输入、登记与暂存目录，沿用同一宿主的进程许可和正式分析准入
+     * 只在虚构根内核实不存在 Git 元数据，以便对照固定的 DIRECTORY 输入身份
+     */
+    private static ProjectIndex analyze(TaskCoordinator tasks, String scenario) throws Exception {
+        Path base = Files.createTempDirectory("config-").toRealPath();
+        boolean restricted = scenario.equals("S03-default");
+        boolean reference = scenario.equals("F04-config");
+        List<String> selected = E01Corpus.prepare(base, restricted || reference ? "F01-auto" : scenario);
+        Path fixture = base.resolve("fixture");
+        Path products = fixture.resolve("Product Service");
+        if (restricted || reference) {
+            Files.writeString(products.resolve("src/main/resources/application.properties"),
+                    restricted ? PRIVATE_CONFIG : "spring.application.name=${catalog.name}\r\n");
+        }
+        Path descriptor = fixture.resolve("config/workspace.yaml");
+        Set<Path> roots = Set.of(fixture.resolve("Order Service"), products);
+        Path state = privateDirectory(base, "state");
+        Path scratch = privateDirectory(base, "scratch");
+        AnalysisRequest request = new AnalysisRequest(UUID.randomUUID(), UUID.randomUUID(), TaskBudget.defaults());
+        DiscoveryPlan plan = DiscoveryPlan.forAnalysis(request,
+                WorkspaceRequest.create(base, List.of(), descriptor, selected),
+                new DiscoveryPolicy(roots, Set.of(), descriptor, roots),
+                OutputPlan.create(base, base, state, scratch, base.resolve("out")));
+        TaskCoordinator.InputTask task = tasks.startProject(plan, new WorkspaceRegistry(UUID.randomUUID(), state));
+        UUID workspace = task.request().workspaceId();
+        TaskReceipt receipt = tasks.await(workspace, task.id());
+        TaskState expected = scenario.equals("F16-overlay") ? TaskState.PARTIAL : TaskState.SUCCEEDED;
+        if (receipt.state() != expected) {
+            throw new AssertionError(scenario + " 任务状态异常 " + receipt.state() + " / " + receipt.reason());
+        }
+        ProjectIndex index = tasks.projectResult(workspace, task.id()).orElseThrow();
+        if (restricted) {
+            InputManifest manifest = tasks.inputResult(workspace, task.id()).orElseThrow();
+            StringBuilder visible = new StringBuilder(new String(manifest.bytes(), UTF_8)).append(receipt);
+            for (RecordType type : RecordType.values()) {
+                for (SemanticRecord record : index.graph().records(type)) {
+                    visible.append(record.fact().data()).append(record.fact().location());
+                }
+            }
+            if (visible.indexOf("synthetic_") >= 0 || visible.indexOf("catalog.password") >= 0
+                    || visible.indexOf(CanonicalJson.raw(UTF_8.encode(PRIVATE_CONFIG))) >= 0
+                    || visible.indexOf(CanonicalJson.raw(UTF_8.encode("synthetic_secret"))) >= 0) {
+                throw new AssertionError("配置原文或敏感摘要进入交付结果");
+            }
+        }
+        return index;
+    }
+
+    private static Path privateDirectory(Path base, String name) throws IOException {
+        return Files.createDirectory(base.resolve(name),
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
     }
 
     /**
@@ -97,10 +232,8 @@ public final class WorkerTrial {
         Path root = Files.createDirectory(base.resolve("repo"));
         Path java = Files.createDirectories(root.resolve("src/main/java")).resolve("Input.java");
         Path yaml = Files.createDirectories(root.resolve("src/main/resources")).resolve("application.yml");
-        Path state = Files.createDirectory(base.resolve("state"),
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-        Path scratch = Files.createDirectory(base.resolve("scratch"),
-                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
+        Path state = privateDirectory(base, "state");
+        Path scratch = privateDirectory(base, "scratch");
         Path out = base.resolve("out");
         AnalysisRequest task = new AnalysisRequest(UUID.randomUUID(), UUID.randomUUID(), TaskBudget.defaults());
         DiscoveryPlan plan = DiscoveryPlan.forAnalysis(task,

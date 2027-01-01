@@ -19,7 +19,7 @@ static int boot(JNIEnv *env) {
     return (*env)->ExceptionCheck(env) ? 78 : 0;
 }
 
-// JVM 在新线程内运行，类路径仅包含本版协议需要的四个签名包内文件
+// JVM 在新线程内运行，类路径仅包含本版协议和配置解析需要的签名包内文件
 static void *invoke(void *result) {
     char path[PATH_MAX], full[PATH_MAX];
     uint32_t length = sizeof(path);
@@ -29,8 +29,8 @@ static void *invoke(void *result) {
     char *end = full + strlen(full) - strlen(suffix);
     if (strcmp(end, suffix)) return NULL;
     *end = '\0';
-    const char *jars[] = {"worker", "jackson-annotations", "jackson-core", "jackson-databind"};
-    char cp[4 * PATH_MAX] = "-Djava.class.path=";
+    const char *jars[] = {"worker", "jackson-annotations", "jackson-core", "jackson-databind", "snakeyaml-engine"};
+    char cp[sizeof(jars) / sizeof(*jars) * PATH_MAX] = "-Djava.class.path=";
     for (size_t i = 0; i < sizeof(jars) / sizeof(*jars); ++i) {
         size_t start = strlen(cp);
         int count = snprintf(cp + start, sizeof(cp) - start, "%s%s/Resources/worker/lib/%s.jar",
