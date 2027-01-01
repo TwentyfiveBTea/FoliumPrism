@@ -102,7 +102,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 - [会话登记](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/WorkspaceRegistry.java)按主体、状态根和完整根集合核对物理身份。目录替换会被拒绝，迁移必须重新授权并明确指定原仓库键。登记只在当前会话内有效。
 - [读取与复核](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)在宿主共享许可内检查已发现的文件版本，建立任务私有只读副本，再比对原始字节和选中范围。撤权、取消或混用版本时不交付。只有独立可用的部分能以 `PARTIAL` 返回。
-- [输入清单](prism-analysis-core/src/main/java/io/foliumprism/workspace/input/InputManifest.java)记录逻辑仓库、源根、相对路径、指纹、版本与绑定。Java 按原始字节计算摘要，证据位置保留 BOM 和 CRLF。配置只允许公开投影，缺少受限提取结果时标为 `UNAVAILABLE`，不返回配置原文摘要和长度。F01 的公开投影由测试明确提供，正式配置提取留到步骤 08。
+- [输入清单](prism-analysis-core/src/main/java/io/foliumprism/workspace/input/InputManifest.java)记录逻辑仓库、源根、相对路径、指纹、版本与绑定。Java 按原始字节计算摘要，证据位置保留 BOM 和 CRLF。配置只允许公开投影，缺少受限提取结果时标为 `UNAVAILABLE`，不返回配置原文摘要和长度。工程任务使用[受限配置提取](#受限配置提取)计算配置指纹。
 - [Git 状态](prism-analysis-core/src/main/java/io/foliumprism/workspace/git/GitState.java)需宿主对相应根显式批准 `gitMetadataRoots`。只读本仓的 HEAD、本地松散分支、松散提交与树对象和 v2 索引，比较选中范围的变更，不执行 Git。核实没有 `.git` 才标为 `DIRECTORY`。未授权时不探测，无法核实、遇到打包对象或不支持的布局时标为 `UNKNOWN`，不推断工作树干净。
 - [稳定标识](prism-analysis-core/src/main/java/io/foliumprism/identity/StableIds.java)分别计算范围、输入、分析配置、逻辑对象及修订标识。修订分开记录语义、证据位置和判定依据的变化。
 
@@ -116,13 +116,13 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ### Worker 隔离与仓库准入
 
-**05-A 已通过 macOS 26.3.1 arm64 单用户本地验收，满足步骤 06 和 07 的隔离前置条件。** [本机实测](docs/project/技术设计/开发前设计/08-验收语料与标准答案.md#单用户本地复验)使用虚构项目和临时绑定的受限应用。当前 CLI 仅支持自检，常规自检分装不提供真实项目分析。
+**05-A 已通过 macOS 26.3.1 arm64 单用户本地验收，满足步骤 06 至 08 的隔离前置条件。** [本机实测](docs/project/技术设计/开发前设计/08-验收语料与标准答案.md#单用户本地复验)使用虚构项目和临时绑定的受限应用。当前 CLI 仅支持自检，常规自检分装不提供真实项目分析。
 
 本地验收允许系统确认给定路径的存在性，也允许同一应用身份的测试探针在自有容器内互见合成标记。两项均单独记录。正式 Worker 不得主动探查其他路径、读取外部正文、列目录、写入项目数据或串用其他任务的输入。多用户、远程运行或引入可执行扩展前须重新评估。
 
 - [分析准入检查](prism-analysis-core/src/main/java/io/foliumprism/execution/isolation/WorkerIsolation.java)适用于 `analyze` 及其内部扫描、分析重试、指定来源的 `doctor`、`workspace init` 及片段回源。先核对当次授权、在途额度、系统和 JDK 系列、协议、策略及宿主构建时绑定的应用摘要。再用受控输入完成受限启动、握手、往返与回收，成功后才创建文件访问器。分析隔离预检失败不探测目标，不降级为清单。
 - [macOS 启动器](prism-analysis-core/src/main/java/io/foliumprism/execution/platform/macos/MacOsWorker.java)只选择与宿主分装的固定应用，在启动前和输入交付前分别核对包与运行进程。辅助程序清空环境、关闭多余句柄、核验沙盒、设置资源限制，使用包内运行时从 JNI 启动固定入口。普通 JVM 和实验策略不能替代这一过程。
-- [输入交付](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)复核授权、物理根和固定字节后按模块分配只读槽位。[Core](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/WorkerProtocol.java) 和 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/protocol/WorkerMain.java) 使用独立的 `worker_protocol=1`，在专有管道传输有界 JSONL。每块最多 96 KiB 原始字节，单文件可跨多帧。序号、身份、长度、摘要、封口、结果位置、尾帧和正常退出均须核验。当前只返回输入核验类别，不生成业务事实。
+- [输入交付](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)复核授权、物理根和固定字节后按模块分配只读槽位。[Core](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/WorkerProtocol.java) 和 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/protocol/WorkerMain.java) 使用独立的 `worker_protocol=1`，在专有管道传输有界 JSONL。每块最多 96 KiB 原始字节，单文件可跨多帧。序号、身份、长度、摘要、封口、结果位置、尾帧和正常退出均须核验。普通输入任务只核验槽位，工程任务另协商 `CONFIG_V1` 提取配置。
 - [进程监督](prism-analysis-core/src/main/java/io/foliumprism/execution/WorkerProcess.java)在预检和模块处理之间共用一个进程名额，与扫描许可分开。使用两条短期平台线程处理协议和错误流。任务总时限包括预检和排队，预检与各模块共享日志上限。撤权、超时、崩溃或协议异常均停止交付。回收超时保留相关额度，重试须重新准入和固定输入。
 
 当前策略 `macos-app-sandbox-v3` 不为 Worker 分配可写的任务临时区。JVM 堆、直接内存、元空间分别限制为 512、128、128 MiB。宿主在放行管道前取首个 RSS 样本，之后循环检查直至进程退出，每轮最多等待 20 ms。1 GiB 等值允许，首次观测超额或确认 JVM 内存耗尽时终止并返回 `RESOURCE_LIMIT`，监测失效返回 `UNSUPPORTED`。采样可能漏掉短时峰值。已有有效样本后内核若明确报告进程消失，宿主最多等 20 ms 确认退出，仍核对退出码及协议完整性。
@@ -173,16 +173,33 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 步骤 07 由受信宿主调用 `TaskCoordinator.startProject`。沿用分析准入、会话登记和输入复核，在本次模块副本全部派发成功后，用 `projectResult` 取得内存中的 [ProjectIndex](prism-analysis-core/src/main/java/io/foliumprism/workspace/project/ProjectIndex.java)。读取该任务的工程图、输入清单或发现清单时，均复核原始请求和登记范围的授权。结果随回执释放，不推进生效版本。独立清单和 `startInput` 保留原有行为。
 
 - 直接传入的每个根只识别 `app` 模块的 `main` 源集，默认源根为 `src/main/java`。外置描述可指定模块、生产源根和配置清单。生成源码目录需要单独授权。缺失生产源根时保留缺口，提示传入实际模块根或修改 `source_root`，不下探子工程。
-- 工程任务按已归入模块的源码和配置统计成功数。缺少源根的仓库中发现的配置计入跳过。若没有任何文件归入模块，只保留发现清单，不交付工程图或输入清单。发现阶段的缺口保留 `DISCOVERY` 标识。
+- 工程任务按已归入模块的源码和配置统计成功数，扣除整文件解析失败的配置。缺少源根的仓库中发现的配置计入跳过。若没有任何文件归入模块，只保留发现清单，不交付工程图或输入清单。发现阶段的缺口保留 `DISCOVERY` 标识。
 - `sources(moduleId)` 仅返回该模块已核验的生产 Java 文件。配置单独归属，测试目录、其他仓库、宿主类路径不补充可见声明。当前不解析 Maven 多模块依赖。
 - 服务身份由仓库和模块键确定。人工绑定优先，保留被覆盖的配置证据。选中的人工名称须符合语义模型的名称约束，保留大小写。非法名称在登记前返回 YAML 字段及行列，不回显名称。没有可靠名称时保留服务和 `UNKNOWN_SERVICE` 诊断，不从目录名推定。
 - `services(environment, name)` 在本次范围内按环境和名称精确查找，按稳定标识返回全部候选。超出候选预算时拒绝建图，不截断候选或自动选定远程目标。
-- 配置只消费已核验的 `spring.application.name` 投影。显式空列表表示无需检查配置文件。预算耗尽导致的未检查项阻止自动推定服务名，不据此报告文件缺失。专项测试使用人工核实的字段和原文位置。正式配置提取留到步骤 08，投影不可用时保留缺口。当前没有新增 CLI 命令。
+- 配置只消费已核验的 `spring.application.name` 投影。显式空列表表示无需检查配置文件。预算耗尽导致的未检查项阻止自动推定服务名，不据此报告文件缺失。投影不可用时保留缺口。当前没有新增 CLI 命令。
 
 在仓库根目录运行步骤 07 专项测试。
 
 ```sh
 ./mvnw -B -ntp -pl prism-analysis-core '-Dtest=ProjectInputTest,ProjectBoundaryTest,ServiceIdentityTest,E01ProjectTest,E01InputTest,E01Semantic*Test,GitInputTest,FileFingerprintTest,InputTaskTest,RepositoryAdmissionTest,InventoryAdmissionTest,WorkspaceYamlTest,WorkspaceDiscoveryTest,DiscoveryInventoryTest,GraphTest' test
+```
+
+### 受限配置提取
+
+步骤 08 在 `startProject` 中按仓库、模块和选定环境提取 `spring.application.name`。每个模块的 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/config/ConfigProjection.java) 只读取本次固定的只读副本。[宿主](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/ConfigReceipt.java) 核对声明、原文区间、允许公开的值和返回的槽位。所有模块正常结束后才生成最终输入标识和工程图。
+
+- 支持 UTF-8 properties 的直接键，以及单文档 YAML 的直接键、层次键和单行行内映射。区间从声明键开始，以原文 UTF-16 码元计，保留 BOM、CRLF 和补充字符的偏移。
+- properties 键支持点转义，服务名值只接受直接写法。无关值的合法转义不参与取名，续行和非法 Unicode 转义仍拒绝。普通 `spring.config.*` 键可与服务名共存，导入、加载位置和条件激活等配置仍按覆盖处理。
+- 每文件最多 256 KiB、16 层、2,048 个键，单个标量最多 8 KiB。拒绝锚点、别名、标签、合并键和多文档覆盖。遇到 profile、外部加载或受限语法时保留原因，不读取宿主环境、系统属性或远程配置。
+- 只有可公开的直接名称能参与自动推定。文件内重复声明保留冲突位置，同级文件异值保留各自依据。占位符、默认值和动态表达式不求值，敏感值和地址字面量不公开。人工绑定优先，撤销后按本次配置重算。
+- 字段未解不影响文件采集成功数。整份配置无法解析时记录 `PARSE` 缺口，有其他可用输入则交付 `PARTIAL`，否则只保留发现清单和任务回执。诊断展示上限不影响失败总数或配置拒绝帧的接收。协议、授权和进程安全检查失败时停止交付。独立清单和 `startInput` 均不提取配置。
+
+在仓库根目录运行配置与宿主专项测试，再按[隔离复验说明](#worker-隔离与仓库准入)验证实际分装和受限进程。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-worker '-Dtest=*Config*Test,WorkerMainTest' test
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=ConfigReceiptTest,WorkerProtocolTest,WorkerIsolationTest,RepositoryAdmissionTest,FileFingerprintTest,ServiceIdentityTest,ProjectBoundaryTest,E01ProjectTest' test
 ```
 
 ### Core 包结构
