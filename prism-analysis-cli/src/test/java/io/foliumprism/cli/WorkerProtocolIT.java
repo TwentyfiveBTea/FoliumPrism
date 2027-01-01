@@ -251,6 +251,80 @@ class WorkerProtocolIT {
         assertNull(paths.getLast().value());
     }
 
+    @Test
+    void feignKeepsClientAndMvcEvidenceWithoutPublishingAddressesOrDefaults(@TempDir Path directory)
+            throws Exception {
+        ProbeDistributionIT.checkStagedJars();
+        String text = "\uFEFF" + """
+                // 订单 🧭
+                import org.springframework.cloud.openfeign.FeignClient;
+                import org.springframework.web.bind.annotation.PutMapping;
+                import org.springframework.web.bind.annotation.PatchMapping;
+                import org.springframework.web.bind.annotation.DeleteMapping;
+                import org.springframework.web.bind.annotation.RequestMapping;
+                import org.springframework.web.bind.annotation.RequestMethod;
+                import static org.springframework.web.bind.annotation.RequestMethod.OPTIONS;
+                class Paths { static final String BASE = "/api"; }
+                @Deprecated @FeignClient(name = "${catalog.name:synthetic_default}", contextId = "reader",
+                    path = Paths.BASE + "/items", url = "https://synthetic_private.example.invalid")
+                interface Client {
+                    @PutMapping("/{id}") void replace();
+                    @PatchMapping(path = Missing.PATH, headers = "Authorization=synthetic_header") void update();
+                    @DeleteMapping("/{id}") void remove();
+                    @RequestMapping(method = {RequestMethod.HEAD, OPTIONS,
+                        org.springframework.web.bind.annotation.RequestMethod.TRACE, RequestMethod.QUERY}) void info();
+                    @PutMapping default void local() {}
+                }
+                @org.springframework.cloud.openfeign.FeignClient(value = "catalog", url = Missing.URL)
+                interface Dynamic {}
+                @org.springframework.stereotype.Controller class Products { @PutMapping("/items") void save() {} }
+                """.replace("\n", "\r\n");
+        Slot java = slot("1", "JAVA", text);
+        Slot config = slot("2", "PROPERTIES", "spring.application.name=orders");
+        Slot sibling = slot("3", "JAVA", "@interface FeignClient {} @FeignClient interface Fake {}");
+        Module module = Module.feign(UUID.randomUUID(), "module_" + "a".repeat(64), List.of(java, config, sibling));
+        AtomicReference<WorkerProtocol.Delivery> staged = new AtomicReference<>();
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
+            WorkerProcess.run(resources, () -> start(directory), (fromWorker, toWorker) ->
+                    staged.set(WorkerProtocol.analyze(module, fromWorker, toWorker, () -> {},
+                            TaskBudget.defaults(), bytes -> true)), () -> {},
+                    TimeUnit.SECONDS.toNanos(15), TimeUnit.SECONDS.toNanos(2), 0);
+        }
+        WorkerProtocol.Delivery result = staged.get();
+        assertEquals("orders", result.projections().get(config.fileId()).fields().getFirst().publicValue());
+        assertTrue(result.javaFacts().get(sibling.fileId()).annotations().isEmpty());
+        JavaFacts facts = result.javaFacts().get(java.fileId());
+        List<JavaFacts.Annotation> items = facts.annotations();
+        assertEquals(List.of("FeignClient", "PutMapping", "PatchMapping", "DeleteMapping", "RequestMapping",
+                "FeignClient", "Controller", "PutMapping"), items.stream().map(JavaFacts.Annotation::name).toList());
+        assertEquals(List.of("Client", "replace", "update", "remove", "info", "Dynamic", "Products", "save"),
+                items.stream().map(item -> facts.declarations().get(item.declaration()).name()).toList());
+        JavaFacts.Annotation client = items.getFirst();
+        assertEquals(1, client.ordinal());
+        assertEquals("import org.springframework.cloud.openfeign.FeignClient;", original(text, client.imported()));
+        List<JavaFacts.Attribute> attributes = client.attributes();
+        assertEquals(List.of("name", "contextId", "path", "url"), attributes.stream().map(JavaFacts.Attribute::key).toList());
+        assertEquals(List.of("${catalog.name}", "reader", "/api/items"),
+                attributes.subList(0, 3).stream().map(JavaFacts.Attribute::value).toList());
+        assertEquals(List.of("\"/api\"", "\"/items\""),
+                attributes.get(2).sources().stream().map(item -> original(text, item)).toList());
+        assertTrue(attributes.getLast().restricted());
+        assertNull(attributes.getLast().value());
+        assertNull(items.get(2).attributes().getFirst().value());
+        assertTrue(items.get(2).attributes().getLast().restricted());
+        List<JavaFacts.Attribute> methods = items.get(4).attributes();
+        assertEquals(List.of("HEAD", "OPTIONS", "TRACE"),
+                methods.subList(0, 3).stream().map(JavaFacts.Attribute::value).toList());
+        assertNull(methods.getLast().value());
+        assertEquals("RequestMethod.QUERY", original(text, methods.getLast().location()));
+        JavaFacts.Annotation dynamic = items.get(5);
+        assertNull(dynamic.imported());
+        assertEquals("catalog", dynamic.attributes().getFirst().value());
+        assertNull(dynamic.attributes().getLast().value());
+        assertFalse(dynamic.attributes().getLast().restricted());
+        assertFalse(items.toString().contains("synthetic_"));
+    }
+
     private static String original(String source, Location location) {
         return source.substring(location.range().startUtf16(), location.range().endUtf16());
     }
