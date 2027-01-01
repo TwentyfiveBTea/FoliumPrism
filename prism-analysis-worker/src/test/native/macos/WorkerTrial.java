@@ -115,7 +115,7 @@ public final class WorkerTrial {
             new WorkerTrial().reject(host, Path.of(args[2]), args[3], TaskCode.RESOURCE_LIMIT);
             // 压力停止后在同一宿主重新获取独占许可，仍只派发固定的虚构输入
             verifyProject(host, Files.createTempDirectory("fixture-").toRealPath());
-            verifyCorpus(host);
+            verifyCorpus(host, QueryTrial.platform(worker));
         }
         if (!host.isTerminated()) {
             throw new AssertionError("正式进程资源仍被占用");
@@ -126,8 +126,8 @@ public final class WorkerTrial {
     /**
      * 对照公开样例的输入身份和证据。由受限进程提取配置与语言事实，宿主不预置投影
      */
-    private static void verifyCorpus(ExecutionResources host) throws Exception {
-        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource(), host)) {
+    private static void verifyCorpus(ExecutionResources host, String platformDigest) throws Exception {
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource(), host, platformDigest)) {
             ProjectIndex baseline = analyze(tasks, "F01");
             ProjectIndex automatic = analyze(tasks, "F01-auto");
             SemanticRecord bound = baseline.services("local", "products").getFirst();
@@ -395,6 +395,7 @@ public final class WorkerTrial {
             throw new AssertionError(scenario + " 任务状态异常 " + receipt.state() + " / " + receipt.reason());
         }
         ProjectIndex index = tasks.projectResult(workspace, task.id()).orElseThrow();
+        QueryTrial.verify(tasks, receipt, scenario, fixture);
         if (restricted || scenario.equals("F04-default") || scenario.startsWith("F08")) {
             InputManifest manifest = tasks.inputResult(workspace, task.id()).orElseThrow();
             StringBuilder visible = new StringBuilder(new String(manifest.bytes(), UTF_8)).append(receipt);

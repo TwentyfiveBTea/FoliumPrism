@@ -112,7 +112,7 @@ def check_supervisor(location, worker, probe):
         shutil.copytree(core / "resources" / inputs, Path(classes) / inputs)
         subprocess.run([jdk / "bin/javac", "-encoding", "UTF-8", "-proc:none", "-cp", host / "*",
                         "-d", classes, sources / "application/task/ControlledSource.java",
-                        sources / "corpus/E01Corpus.java", tests / "WorkerTrial.java", tests / "FeignTrial.java"], check=True)
+                        sources / "corpus/E01Corpus.java", tests / "WorkerTrial.java", tests / "FeignTrial.java", tests / "QueryTrial.java"], check=True)
         # 多组双仓任务逐个重新验签、启动与回收，外层等待不改变单任务和进程预算
         trial = subprocess.run([jdk / "bin/java", "-Djava.io.tmpdir=" + classes, "-cp", classes + ":" + str(host / "*"),
                                 "io.foliumprism.execution.platform.macos.WorkerTrial", *worker, *probe],
