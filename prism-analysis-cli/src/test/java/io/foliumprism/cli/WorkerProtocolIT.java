@@ -8,6 +8,7 @@ import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.execution.protocol.WorkerProtocol;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
+import io.foliumprism.model.evidence.EvidenceSource.Location;
 import io.foliumprism.model.symbol.enums.SymbolKind;
 import io.foliumprism.workspace.enums.ConfigIssue;
 import io.foliumprism.workspace.enums.ProjectionState;
@@ -168,6 +169,90 @@ class WorkerProtocolIT {
             assertEquals(SymbolKind.CONSTRUCTOR, result.javaFacts().get(target.fileId()).declarations()
                     .get(calls.getLast().targets().getFirst().declaration()).kind());
         }
+    }
+
+    @Test
+    void mvcKeepsSourceEvidenceAcrossProcessesWithoutPublishingSensitiveValues(@TempDir Path directory)
+            throws Exception {
+        ProbeDistributionIT.checkStagedJars();
+        String source = "\uFEFF" + """
+                // 商品 🧭
+                import org.springframework.stereotype.Controller; // 显式导入
+                import org.springframework.web.bind.annotation.RequestMapping;
+                import org.springframework.web.bind.annotation.RequestMethod;
+                import static org.springframework.web.bind.annotation.RequestMethod.POST;
+                @Deprecated @Controller("aboutBean") // 组件名
+                @RequestMapping("/products")
+                class Products {
+                    static final String ROOT = "/items";
+                    @SuppressWarnings("unused") @RequestMapping(path = {ROOT + "/{id}", "/all"}, method = {RequestMethod.GET, POST},
+                        headers = "Authorization=synthetic_private", params = Missing.FILTER) // 约束
+                    void load() {}
+                }
+                """.replace("\n", "\r\n");
+        Slot java = slot("1", "JAVA", source);
+        Slot config = slot("2", "PROPERTIES", "spring.application.name=products");
+        Slot sameName = slot("3", "JAVA", """
+                package catalog;
+                import org.springframework.web.bind.annotation.*;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.GetMapping;
+                class A { static final String ROOT = "/a"; }
+                class B { static final String ROOT = "/b"; }
+                @RestController @RequestMapping("/unknown") class Items {
+                    @GetMapping(path = {A.ROOT, B.ROOT}, headers = "Host=10.0.0.1") void lookup() {}
+                }
+                """);
+        Module module = Module.mvc(UUID.randomUUID(), "module_" + "a".repeat(64), List.of(java, config, sameName));
+        AtomicReference<WorkerProtocol.Delivery> staged = new AtomicReference<>();
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
+            WorkerProcess.run(resources, () -> start(directory), (fromWorker, toWorker) ->
+                    staged.set(WorkerProtocol.analyze(module, fromWorker, toWorker, () -> {},
+                            TaskBudget.defaults(), bytes -> true)), () -> {},
+                    TimeUnit.SECONDS.toNanos(15), TimeUnit.SECONDS.toNanos(2), 0);
+        }
+        WorkerProtocol.Delivery result = staged.get();
+        assertEquals("products", result.projections().get(config.fileId()).fields().getFirst().publicValue());
+        JavaFacts facts = result.javaFacts().get(java.fileId());
+        List<JavaFacts.Annotation> annotations = facts.annotations();
+        assertEquals(List.of("Controller", "RequestMapping", "RequestMapping"),
+                annotations.stream().map(JavaFacts.Annotation::name).toList());
+        JavaFacts.Annotation controller = annotations.getFirst();
+        assertEquals("import org.springframework.stereotype.Controller;", original(source, controller.imported()));
+        assertEquals("@Controller(\"aboutBean\")", original(source, controller.location()));
+        assertEquals(6, controller.location().range().startLine());
+        assertEquals(1, controller.ordinal());
+        assertTrue(controller.attributes().isEmpty());
+        assertEquals("/products", annotations.get(1).attributes().getFirst().value());
+        JavaFacts.Annotation method = annotations.getLast();
+        assertEquals(1, method.ordinal());
+        assertEquals("load", facts.declarations().get(method.declaration()).name());
+        assertTrue(original(source, method.location()).endsWith("Missing.FILTER)"));
+        List<JavaFacts.Attribute> attributes = method.attributes();
+        assertEquals(List.of("path", "path", "method", "method", "headers", "params"),
+                attributes.stream().map(JavaFacts.Attribute::key).toList());
+        assertEquals(List.of("/items/{id}", "/all", "GET", "POST"),
+                attributes.subList(0, 4).stream().map(JavaFacts.Attribute::value).toList());
+        assertEquals("ROOT + \"/{id}\"", original(source, attributes.getFirst().location()));
+        assertEquals(List.of("\"/items\"", "\"/{id}\""),
+                attributes.getFirst().sources().stream().map(item -> original(source, item)).toList());
+        assertNull(attributes.get(4).value());
+        assertFalse(annotations.toString().contains("synthetic_private"));
+        assertNull(attributes.getLast().value());
+        assertTrue(attributes.getLast().sources().isEmpty());
+        assertEquals("Missing.FILTER", original(source, attributes.getLast().location()));
+        List<JavaFacts.Annotation> second = result.javaFacts().get(sameName.fileId()).annotations();
+        assertEquals(List.of("RestController", "UNRESOLVED_MAPPING", "GetMapping"),
+                second.stream().map(JavaFacts.Annotation::name).toList());
+        List<JavaFacts.Attribute> paths = second.getLast().attributes();
+        assertEquals("/a", paths.getFirst().value());
+        assertEquals("/b", paths.get(1).value());
+        assertTrue(paths.getLast().restricted());
+        assertNull(paths.getLast().value());
+    }
+
+    private static String original(String source, Location location) {
+        return source.substring(location.range().startUtf16(), location.range().endUtf16());
     }
 
     private static Slot slot(String id, String kind, String content) {
