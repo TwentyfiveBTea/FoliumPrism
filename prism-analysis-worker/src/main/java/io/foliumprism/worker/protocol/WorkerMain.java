@@ -1,6 +1,7 @@
 package io.foliumprism.worker.protocol;
 
 import io.foliumprism.worker.config.ConfigProjection;
+import io.foliumprism.worker.java.JavaProjection;
 import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.json.JsonFactory;
@@ -23,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -33,7 +35,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
  * 每个受限进程只接收一个模块。封口后只按槽位访问内存副本，不接收任何宿主路径
- * 按握手能力选择纯输入核验或在核验后提取配置，Java 槽位仍只验证输入
+ * 按握手能力选择纯输入核验、配置提取或模块内 Java 与配置联合提取
  */
 public final class WorkerMain {
 
@@ -52,7 +54,8 @@ public final class WorkerMain {
                     .build())
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-            .disable(JsonWriteFeature.ESCAPE_FORWARD_SLASHES)
+            .enable(JsonWriteFeature.COMBINE_UNICODE_SURROGATES_IN_UTF8)
+            .disable(JsonWriteFeature.ESCAPE_FORWARD_SLASHES, JsonWriteFeature.WRITE_HEX_UPPER_CASE)
             .build();
 
     private final InputStream input;
@@ -80,7 +83,7 @@ public final class WorkerMain {
         require(frameLimit <= MAX_FRAME_BYTES && byteLimit <= MAX_INPUT_BYTES && JSON.writeValueAsBytes(hello).length < frameLimit);
         validate(hello, "HELLO", 4);
         capability = text(hello, "capability");
-        require(Set.of("VERIFY_INPUT", "CONFIG_V1").contains(capability) && number(hello, "worker_protocol") == 1);
+        require(Set.of("VERIFY_INPUT", "CONFIG_V1", "PROJECT_V1").contains(capability) && number(hello, "worker_protocol") == 1);
     }
 
     /**
@@ -177,9 +180,11 @@ public final class WorkerMain {
     }
 
     /**
-     * 按协商能力返回核验分类或配置声明及位置。只传获准的公开值，不报告原文长度和摘要
+     * 封口后才能在同一类型环境解析模块内全部 Java 文件。响应仍严格按输入槽位顺序输出
      */
     private void acknowledge(List<Slot> slots) throws IOException {
+        boolean project = "PROJECT_V1".equals(capability);
+        Map<String, JavaProjection> language = project ? analyze(slots) : Map.of();
         MessageDigest results = digest();
         int completed = 0;
         int problems = 0;
@@ -187,12 +192,18 @@ public final class WorkerMain {
         int facts = 0;
         for (Slot slot : slots) {
             completed++;
-            if ("CONFIG_V1".equals(capability) && !"JAVA".equals(slot.kind())) {
-                ConfigProjection projection = ConfigProjection.read(slot.kind(), slot.content(), () -> {
-                    if (Thread.currentThread().isInterrupted()) {
-                        throw new java.util.concurrent.CancellationException();
-                    }
-                });
+            if (project && "JAVA".equals(slot.kind())) {
+                JavaProjection projection = language.get(slot.file());
+                if (projection.failed()) {
+                    problems++;
+                    send("PROBLEM", Map.of("code", "JAVA_REJECTED", "slot", completed, "file", slot.file(),
+                            "reason", "SYNTAX_ERROR"), results);
+                } else {
+                    language(slot, completed, projection, results);
+                    facts += projection.declarations().size() + projection.calls().size() + 1;
+                }
+            } else if ((project || "CONFIG_V1".equals(capability)) && !"JAVA".equals(slot.kind())) {
+                ConfigProjection projection = ConfigProjection.read(slot.kind(), slot.content(), WorkerMain::check);
                 if (projection.problem() != null) {
                     // 每份配置至多一条拒绝帧，不占用致命输入拒绝额度
                     problems++;
@@ -212,6 +223,53 @@ public final class WorkerMain {
             send("PROGRESS", Map.of("completed", completed), null);
         }
         send("DONE", Map.of("facts", facts, "problems", problems, "sha256", finish(results)), null);
+    }
+
+    private static void check() {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new java.util.concurrent.CancellationException();
+        }
+    }
+
+    private static Map<String, JavaProjection> analyze(List<Slot> slots) throws IOException {
+        Map<String, ByteBuffer> sources = new LinkedHashMap<>();
+        for (Slot slot : slots) {
+            if ("JAVA".equals(slot.kind())) {
+                sources.put(slot.file(), slot.content().asReadOnlyBuffer());
+            }
+        }
+        Map<String, JavaProjection> result = JavaProjection.read(sources, WorkerMain::check);
+        require(result.keySet().equals(sources.keySet()));
+        return result;
+    }
+
+    /**
+     * 声明和调用各占一帧。引用只携带本模块逻辑文件标识和声明序号，不传源码片段或 JDT 对象
+     */
+    private void language(Slot slot, int index, JavaProjection projection, MessageDigest digest) throws IOException {
+        for (JavaProjection.Declaration declaration : projection.declarations()) {
+            check();
+            Map<String, Object> data = new TreeMap<>(Map.of("file", slot.file(), "slot", index,
+                    "code", "JAVA_DECLARATION",
+                    "kind", declaration.kind(), "owner", declaration.owner(), "name", declaration.name(),
+                    "signature", declaration.signature(), "binding", declaration.binding(),
+                    "start", declaration.start(), "end", declaration.end()));
+            data.put("evidence", List.of(declaration.evidenceStart(), declaration.evidenceEnd()));
+            send("FACT", data, digest);
+        }
+        for (JavaProjection.Call call : projection.calls()) {
+            check();
+            Map<String, Object> data = new TreeMap<>(Map.of("file", slot.file(), "slot", index, "code", "JAVA_CALL",
+                    "caller", call.caller(), "ordinal", call.ordinal(), "receiver", call.receiver(),
+                    "name", call.name(), "arguments", call.arguments(), "start", call.start(), "end", call.end()));
+            data.put("reason", call.reason());
+            data.put("anchor", call.anchor().stream().map(step -> List.of(step.role(), step.index())).toList());
+            data.put("targets", call.targets().stream().map(target -> List.of(target.file(), target.declaration())).toList());
+            send("FACT", data, digest);
+        }
+        send("FACT", Map.of("file", slot.file(), "slot", index, "code", "JAVA_END",
+                "declarations", projection.declarations().size(), "calls", projection.calls().size(),
+                "diagnostics", projection.diagnostics()), digest);
     }
 
     private boolean verify(Slot slot, int completed, MessageDigest results) throws IOException {

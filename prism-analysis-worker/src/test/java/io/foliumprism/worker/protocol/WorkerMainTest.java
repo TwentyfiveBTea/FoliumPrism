@@ -38,6 +38,26 @@ class WorkerMainTest {
             """.formatted(CHANNEL, MODULE, TASK);
 
     @Test
+    void projectCapabilitySealsJavaFactsAndStillExtractsConfiguration() throws Exception {
+        String project = HELLO.replace("VERIFY_INPUT", "PROJECT_V1");
+        String output = exchange(project + BEGIN + INPUT + SEAL);
+        List<String> lines = output.lines().toList();
+        assertTrue(lines.getFirst().contains("PROJECT_V1"));
+        assertTrue(lines.get(1).contains("\"code\":\"JAVA_DECLARATION\""));
+        assertTrue(lines.get(1).contains("\"name\":\"User\""));
+        assertTrue(lines.get(1).contains("\"start\":6"));
+        assertTrue(lines.get(2).contains("\"code\":\"JAVA_END\""));
+        assertTrue(lines.get(3).contains("\"completed\":1"));
+        assertTrue(lines.getLast().contains("\"facts\":2"));
+        assertTrue(lines.getLast().contains(digest(lines.get(1) + "\n" + lines.get(2) + "\n")));
+        assertFalse(output.contains("class User"));
+        String config = INPUT.replace("JAVA", "PROPERTIES");
+        String result = exchange(project + BEGIN + config + SEAL.replace(digest(INPUT), digest(config)));
+        assertTrue(result.contains("CONFIG_END"));
+        assertFalse(result.contains("JAVA_END"));
+    }
+
+    @Test
     void distinguishesMemoryExhaustionFromInvalidFramesWithoutDisclosingInput() {
         InputStream exhausted = new InputStream() {
 
