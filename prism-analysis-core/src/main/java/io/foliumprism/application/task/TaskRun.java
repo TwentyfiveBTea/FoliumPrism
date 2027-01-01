@@ -15,6 +15,7 @@ import io.foliumprism.application.task.TaskSource.Problem;
 import io.foliumprism.application.task.enums.InputKind;
 import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.workspace.access.LocalEvidenceAccess;
 import io.foliumprism.workspace.discovery.DiscoveryResult;
 import io.foliumprism.workspace.input.InputManifest;
 import io.foliumprism.workspace.project.ProjectIndex;
@@ -72,6 +73,8 @@ final class TaskRun {
     InputManifest manifest;
     AnalysisRequest projectRequest;
     ProjectIndex project;
+    LocalEvidenceAccess evidenceAccess;
+    boolean currentProject;
     private long inputBytes;
     long logBytes;
     private int failed;

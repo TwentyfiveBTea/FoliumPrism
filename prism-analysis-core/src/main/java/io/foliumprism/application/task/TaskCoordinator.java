@@ -1,17 +1,23 @@
 package io.foliumprism.application.task;
 
+import io.foliumprism.api.query.enums.QueryStatus;
+import io.foliumprism.api.query.exception.QueryException;
 import io.foliumprism.api.task.AnalysisRequest;
-import io.foliumprism.api.task.TaskReceipt;
 import io.foliumprism.api.task.TaskReceipt.Version;
+import io.foliumprism.api.task.TaskReceipt;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.api.task.enums.TaskStage;
+import io.foliumprism.api.task.enums.TaskState;
+import io.foliumprism.application.query.QueryAccess;
+import io.foliumprism.application.query.QuerySession;
+import io.foliumprism.application.query.QueryWorkspace;
 import io.foliumprism.application.task.TaskSource.Contribution;
 import io.foliumprism.application.task.TaskSource.Item;
 import io.foliumprism.application.task.TaskSource.Plan;
 import io.foliumprism.application.task.TaskSource.Revision;
 import io.foliumprism.application.task.exception.TaskException;
-import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.ExecutionResources.Reservation;
+import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.workspace.access.DiscoveryPlan;
 import io.foliumprism.workspace.access.InputPlan;
@@ -56,6 +62,8 @@ public final class TaskCoordinator implements AutoCloseable {
     private record AuthorizedVersion(UUID grant, Version version) {}
 
     private final TaskSource source;
+    private final Map<UUID, QueryWorkspace> queries = new HashMap<>();
+    private final String platformDigest;
     private final Map<UUID, TaskRun> runs = new HashMap<>();
     private final Map<Scope, AuthorizedVersion> versions = new HashMap<>();
     private final Set<Scope> uncertain = new HashSet<>();
@@ -67,7 +75,7 @@ public final class TaskCoordinator implements AutoCloseable {
      * 独立宿主拥有并关闭自己的资源。禁止使用目标仓库提供的实现
      */
     public TaskCoordinator(TaskSource source) {
-        this(source, new ExecutionResources(ExecutionPolicy.defaults()), true);
+        this(source, new ExecutionResources(ExecutionPolicy.defaults()), true, null);
     }
 
     /**
@@ -75,10 +83,22 @@ public final class TaskCoordinator implements AutoCloseable {
      * 同一工作区的结果和生效代次仍由原协调器维护
      */
     public TaskCoordinator(TaskSource source, ExecutionResources resources) {
-        this(source, resources, false);
+        this(source, resources, false, null);
     }
 
-    private TaskCoordinator(TaskSource source, ExecutionResources resources, boolean ownsResources) {
+    /**
+     * 提供本宿主受信 Worker 的平台类型库摘要时启用工程查询。未提供时保留原有分析行为
+     */
+    public TaskCoordinator(TaskSource source, ExecutionResources resources, String platformDigest) {
+        this(source, resources, false, Objects.requireNonNull(platformDigest));
+        if (!platformDigest.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("无效的平台类型库摘要");
+        }
+    }
+
+    private TaskCoordinator(TaskSource source, ExecutionResources resources, boolean ownsResources,
+                            String platformDigest) {
+        this.platformDigest = platformDigest;
         this.source = Objects.requireNonNull(source);
         this.resources = Objects.requireNonNull(resources);
         this.ownsResources = ownsResources;
@@ -226,6 +246,59 @@ public final class TaskCoordinator implements AutoCloseable {
     }
 
     /**
+     * 按明确的任务号打开本次工程分析。只在锁内获取已终结的输入和结果，快照散列与查询在锁外执行
+     */
+    public QuerySession openQuery(UUID id, QueryAccess access) {
+        UUID workspace = access.workspace();
+        if (access.grant().get() == null) {
+            throw new QueryException(QueryStatus.DENIED);
+        }
+        TaskRun run;
+        QueryWorkspace queriesForWorkspace;
+        TaskReceipt receipt;
+        synchronized (this) {
+            if (platformDigest == null) {
+                throw new QueryException(QueryStatus.UNSUPPORTED);
+            }
+            run = queryRun(workspace, id);
+            receipt = run.receipt();
+            queriesForWorkspace = queries.computeIfAbsent(workspace, QueryWorkspace::new);
+        }
+        return queriesForWorkspace.openProject(run.project, receipt, run.manifest, run.evidenceAccess,
+                () -> queryView(workspace, id), platformDigest, access);
+    }
+
+    private synchronized String queryView(UUID workspace, UUID id) {
+        TaskRun run = queryRun(workspace, id);
+        if (run.state == TaskState.PARTIAL) {
+            return "PARTIAL_ONLY";
+        }
+        return run.currentProject ? "CURRENT" : "HISTORICAL";
+    }
+
+    private TaskRun queryRun(UUID workspace, UUID id) {
+        if (closed) {
+            throw new QueryException(QueryStatus.CANCELLED);
+        }
+        try {
+            TaskRun run = result(workspace, id, candidate -> candidate)
+                    .orElseThrow(() -> new QueryException(QueryStatus.NOT_FOUND));
+            if (run.project == null) {
+                throw new QueryException(QueryStatus.NOT_FOUND);
+            }
+            return run;
+        } catch (TaskException failure) {
+            throw new QueryException(switch (failure.code()) {
+                case NOT_FOUND -> QueryStatus.NOT_FOUND;
+                case DENIED -> QueryStatus.DENIED;
+                case RESOURCE_LIMIT -> QueryStatus.RESOURCE_LIMIT;
+                case CANCELLED -> QueryStatus.CANCELLED;
+                default -> QueryStatus.FAILED;
+            });
+        }
+    }
+
+    /**
      * 重新核验会话授权后获取发现清单。进行中、取消或未经核验时没有清单
      */
     public synchronized Optional<DiscoveryResult> discoveryResult(UUID workspace, UUID id) {
@@ -311,6 +384,13 @@ public final class TaskCoordinator implements AutoCloseable {
             throw new TaskException(INVALID_STATE);
         }
         runs.remove(id);
+        QueryWorkspace readers = queries.get(workspace);
+        if (readers != null) {
+            readers.releaseRun(id);
+            if (runs.values().stream().noneMatch(other -> other.request.workspaceId().equals(workspace))) {
+                queries.remove(workspace);
+            }
+        }
     }
 
     /**
@@ -516,7 +596,7 @@ public final class TaskCoordinator implements AutoCloseable {
                     run.begin();
                 }
                 if (input != null && run.projectRequest != null) {
-                    analysis = input.identify(progress(run), run.id);
+                    analysis = input.identify(progress(run), run.id, resources);
                     prepared = analysis.result();
                 } else if (input != null) {
                     prepared = input.freeze(progress(run), run.id);
@@ -600,6 +680,18 @@ public final class TaskCoordinator implements AutoCloseable {
                     if (usable > 0) {
                         run.manifest = prepared.manifest();
                         run.project = project;
+                        if (project != null) {
+                            run.evidenceAccess = analysis.evidenceAccess();
+                            if (run.state == TaskState.SUCCEEDED) {
+                                // 完整分析仅更新会话内同范围视图，局部结果和查询均不推进发布代次
+                                for (TaskRun previous : runs.values()) {
+                                    if (previous.currentProject && previous.manifest.scopeId().equals(run.manifest.scopeId())) {
+                                        previous.currentProject = false;
+                                    }
+                                }
+                                run.currentProject = true;
+                            }
+                        }
                     }
                 } else {
                     commit(run, result);

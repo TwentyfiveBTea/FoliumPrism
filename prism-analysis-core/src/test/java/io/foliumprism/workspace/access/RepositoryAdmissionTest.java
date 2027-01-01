@@ -1,14 +1,20 @@
 package io.foliumprism.workspace.access;
 
+import io.foliumprism.api.query.QueryLimits;
+import io.foliumprism.api.query.SearchQuery;
+import io.foliumprism.api.query.enums.QueryStatus;
+import io.foliumprism.api.query.exception.QueryException;
 import io.foliumprism.api.task.AnalysisRequest;
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.TaskReceipt;
 import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.api.task.enums.TaskStage;
+import io.foliumprism.application.query.QueryAccess;
+import io.foliumprism.application.query.QuerySession;
 import io.foliumprism.application.task.ControlledSource;
-import io.foliumprism.application.task.TaskCoordinator;
 import io.foliumprism.application.task.TaskCoordinator.InputTask;
+import io.foliumprism.application.task.TaskCoordinator;
 import io.foliumprism.application.task.TaskSource.Revision;
 import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
@@ -44,6 +50,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -167,6 +174,63 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
             UUID workspace = task.request().workspaceId();
             assertEquals(SUCCEEDED, tasks.await(workspace, task.id()).state());
             assertEquals(1, tasks.projectResult(workspace, task.id()).orElseThrow().services("dev", "OrderApp").size());
+        }
+    }
+
+    @Test
+    void queryReadersPinRunsWithoutRescanningOrPromotingOlderResults() throws Exception {
+        AtomicBoolean granted = new AtomicBoolean(true);
+        AtomicBoolean broken = new AtomicBoolean();
+        ControlledSource source = new ControlledSource() {
+
+            @Override
+            public Revision current(AnalysisRequest request) {
+                if (broken.get()) {
+                    throw new IllegalStateException("内部错误");
+                }
+                return request.equals(intent) && !granted.get() ? null : super.current(request);
+            }
+        };
+        AtomicInteger launches = new AtomicInteger();
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> launches.incrementAndGet());
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults());
+             TaskCoordinator tasks = new TaskCoordinator(source, resources, "1".repeat(64))) {
+            InputTask first = tasks.startProject(plan(gate, input, other), registry);
+            UUID workspace = first.request().workspaceId();
+            UUID epoch = UUID.randomUUID();
+            QueryAccess access = new QueryAccess(workspace, () -> epoch, id -> true);
+            assertEquals(SUCCEEDED, tasks.await(workspace, first.id()).state());
+            try (QuerySession old = tasks.openQuery(first.id(), access)) {
+                assertEquals("CURRENT", ((Map<?, ?>) old.open().fields().get("freshness")).get("view"));
+                SearchQuery files = SearchQuery.byKind("FILE");
+                QueryLimits one = QueryLimits.defaults().withItems(1);
+                String token = (String) ((Map<?, ?>) old.query(files, one, null).fields().get("page")).get("cursor");
+                assertNotNull(token);
+                Files.writeString(java, "class Changed {}");
+                InputTask second = tasks.startProject(plan(gate, input, other), registry);
+                assertEquals(SUCCEEDED, tasks.await(workspace, second.id()).state());
+                int started = launches.get();
+                try (QuerySession latest = tasks.openQuery(second.id(), access)) {
+                    assertEquals("HISTORICAL", ((Map<?, ?>) old.open().fields().get("freshness")).get("view"));
+                    assertNotEquals(latest.open().fields().get("snapshot_id"), old.open().fields().get("snapshot_id"));
+                    assertThrows(QueryException.class, () -> latest.query(files, one, token));
+                    assertThrows(QueryException.class, () -> old.query(files, one, token));
+                    assertEquals(QueryStatus.OK, old.query(files).status());
+                    tasks.releaseReceipt(workspace, first.id());
+                    assertEquals(QueryStatus.NOT_FOUND, assertThrows(QueryException.class, old::open).status());
+                    assertEquals(QueryStatus.OK, latest.query(files).status());
+                    broken.set(true);
+                    assertEquals(QueryStatus.FAILED, assertThrows(QueryException.class, latest::open).status());
+                    broken.set(false);
+                    QueryAccess change = new QueryAccess(workspace, () -> epoch, id -> granted.getAndSet(false));
+                    try (QuerySession interrupted = tasks.openQuery(second.id(), change)) {
+                        assertEquals(QueryStatus.DENIED, assertThrows(QueryException.class,
+                                () -> interrupted.query(files)).status());
+                    }
+                    assertEquals(QueryStatus.DENIED, assertThrows(QueryException.class, latest::open).status());
+                    assertEquals(started, launches.get());
+                }
+            }
         }
     }
 
