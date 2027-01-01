@@ -134,6 +134,7 @@ public final class ExecutionResources implements AutoCloseable {
         private final Thread owner = Thread.currentThread();
         private final long startedNanos = System.nanoTime();
         private boolean released;
+        private long readingMemory;
 
         private Reservation(UUID workspace) {
             this.workspace = workspace;
@@ -146,9 +147,43 @@ public final class ExecutionResources implements AutoCloseable {
             return startedNanos;
         }
 
+        /**
+         * 受限片段预检完成后在当前线程内借用同一处理许可和工作集，不能插队或兑换任务
+         * 未取得时不等待，关闭本次预留时一并归还
+         *
+         * @param bytes 本次读取及检查所需的正字节数
+         * @return 是否已取得两项资源
+         */
+        public boolean tryAcquireReading(long bytes) {
+            synchronized (ExecutionResources.this) {
+                reap();
+                if (closed || released || owner != Thread.currentThread() || readingMemory != 0
+                        || !reservations.contains(this) || workerReservation == this || bytes <= 0
+                        || bytes > MEMORY_BYTES.maximum() - reservedMemory) {
+                    return false;
+                }
+                try {
+                    if (!processing.tryAcquire(0, TimeUnit.NANOSECONDS)) {
+                        return false;
+                    }
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                readingMemory = bytes;
+                reservedMemory += bytes;
+                return true;
+            }
+        }
+
         @Override
         public void close() {
             synchronized (ExecutionResources.this) {
+                if (readingMemory > 0) {
+                    reservedMemory -= readingMemory;
+                    readingMemory = 0;
+                    processing.release();
+                }
                 released = true;
                 reap();
             }
@@ -185,7 +220,7 @@ public final class ExecutionResources implements AutoCloseable {
         Objects.requireNonNull(expired);
         reap();
         if (reservation != null && (!reservations.contains(reservation) || reservation.released
-                || reservation == workerReservation)) {
+                || reservation == workerReservation || reservation.readingMemory > 0)) {
             throw new IllegalStateException("预检凭据不可用");
         }
         if (full(workspace, reservation)) {

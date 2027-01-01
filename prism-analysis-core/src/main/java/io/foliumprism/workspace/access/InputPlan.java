@@ -3,6 +3,8 @@ package io.foliumprism.workspace.access;
 import io.foliumprism.api.task.AnalysisRequest;
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.enums.TaskCode;
+import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.isolation.WorkerIsolation;
 import io.foliumprism.identity.StableIds;
 import io.foliumprism.workspace.access.WorkspaceDiscovery.Source;
 import io.foliumprism.workspace.configuration.WorkspaceDescription;
@@ -64,11 +66,17 @@ public final class InputPlan {
 
     /**
      * 仅供宿主交付本次已核验的工程结果。无可用输入时仍保留发现清单和整文件解析失败计数
+     * 回源访问器仅与本次分析的清单和运行号配对，未绑定时为空
      */
-    public record Analysis(Result result, ProjectIndex index, Map<TaskCode, Integer> failures) {
+    public record Analysis(Result result, ProjectIndex index, Map<TaskCode, Integer> failures,
+                           LocalEvidenceAccess evidenceAccess) {
 
         public Analysis {
             failures = Map.copyOf(failures);
+        }
+
+        public Analysis(Result result, ProjectIndex index, Map<TaskCode, Integer> failures) {
+            this(result, index, failures, null);
         }
 
         public Analysis(Result result, ProjectIndex index) {
@@ -77,6 +85,21 @@ public final class InputPlan {
     }
 
     public Analysis identify(Progress progress, UUID runId) throws WorkspaceException, InterruptedException {
+        return identify(progress, runId, null);
+    }
+
+    /**
+     * 只有宿主提供共享资源的隔离分析才为本次可用结果绑定片段回源能力
+     * 登记版本与物理根独立于旧隔离会话，所有回源都须重新预检
+     */
+    public Analysis identify(Progress progress, UUID runId, ExecutionResources resources)
+            throws WorkspaceException, InterruptedException {
+        return identify(progress, runId, resources, WorkerIsolation.installed(), FileAccessProvider::current);
+    }
+
+    Analysis identify(Progress progress, UUID runId, ExecutionResources resources,
+                      WorkerIsolation isolation, FileAccessProvider provider)
+            throws WorkspaceException, InterruptedException {
         InputFreeze freeze = new InputFreeze(workspace, files, binding, task.budget(), progress);
         Prepared prepared = freeze.run(scopeId, file -> null, runId, true);
         if (prepared.project() == null) {
@@ -92,7 +115,11 @@ public final class InputPlan {
         if (index.usableFileCount() == 0) {
             return new Analysis(new Result(prepared.result().inventory(), null), null, index.parseFailures());
         }
-        return new Analysis(prepared.result(), index);
+        LocalEvidenceAccess access = isolated() && resources != null
+                ? new LocalEvidenceAccess(task, runId, prepared.result().manifest(), binding, workspace.sources(),
+                        resources, isolation, provider)
+                : null;
+        return new Analysis(prepared.result(), index, index.parseFailures(), access);
     }
 
     Prepared prepare(Progress progress, Projection projection, UUID runId) throws WorkspaceException {
