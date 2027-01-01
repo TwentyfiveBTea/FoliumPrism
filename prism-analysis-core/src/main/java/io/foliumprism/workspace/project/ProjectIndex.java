@@ -34,6 +34,7 @@ public final class ProjectIndex {
     private record ServiceName(String environment, String name) {}
 
     private final SemanticGraph graph;
+    private EndpointCatalog endpoints;
     private int javaFailures;
     private final Map<TaskCode, Integer> failures = new EnumMap<>(TaskCode.class);
     private final Map<String, Set<DiscoveryReason>> gaps = new HashMap<>();
@@ -84,6 +85,7 @@ public final class ProjectIndex {
 
     private void contribute(ProjectInput input, TaskBudget budget, Consumer<SemanticRecord> add, Progress progress) {
         ModelVersion version = input.version();
+        List<SemanticRecord> mappings = new ArrayList<>();
         add.accept(version.record(new Workspace(input.name())));
         for (ProjectInput.Unit unit : input.units()) {
             progress.module(unit.project().index());
@@ -104,14 +106,16 @@ public final class ProjectIndex {
             SemanticRecord module = version.record(new SourceModule(repository.id(), unit.project().moduleKey(), roots));
             add.accept(module);
             List<SemanticRecord> configs = files(unit, module, add, progress);
+            String serviceId = ServiceIdentity.contribute(version, repository, module, input.environment(),
+                    unit.binding(), unit.coverage().configurations(), configs, add);
             if (!input.javaFacts().isEmpty()) {
                 JavaSemantics java = new JavaSemantics(version, budget, add, progress::check);
-                javaFailures += java.contribute(module.id(), sources.get(module.id()), input.javaFacts());
+                MvcSemantics mvc = new MvcSemantics(serviceId, budget, progress::check, add, mappings);
+                javaFailures += java.contribute(module.id(), sources.get(module.id()), input.javaFacts(), mvc);
             }
-            ServiceIdentity.contribute(version, repository, module, input.environment(), unit.binding(),
-                    unit.coverage().configurations(), configs, add);
         }
         progress.module(0);
+        endpoints = new EndpointCatalog(mappings, progress::check, add);
     }
 
     /**
@@ -212,6 +216,13 @@ public final class ProjectIndex {
      */
     public Map<String, Set<DiscoveryReason>> gaps() {
         return Map.copyOf(gaps);
+    }
+
+    /**
+     * 按服务身份查找本次静态映射，即使缺少可见服务名或调用者也保留目录
+     */
+    public EndpointCatalog endpoints() {
+        return endpoints;
     }
 
     public SemanticGraph graph() {

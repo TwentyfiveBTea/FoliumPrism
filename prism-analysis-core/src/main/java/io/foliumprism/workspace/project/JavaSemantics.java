@@ -38,7 +38,7 @@ import static io.foliumprism.model.enums.RelationKind.JAVA_CALL;
  */
 final class JavaSemantics {
 
-    private record Located(SemanticRecord record, SemanticRecord evidence) {}
+    record Located(SemanticRecord record, SemanticRecord evidence) {}
 
     private final Map<String, List<Located>> declarations = new HashMap<>();
     private final ModelVersion version;
@@ -56,7 +56,7 @@ final class JavaSemantics {
     /**
      * 只统计已归属且整文件失败的源码，缺少框架制品等诊断不改变独立的语言绑定
      */
-    int contribute(String moduleId, List<SemanticRecord> files, Map<String, JavaFacts> inputs) {
+    int contribute(String moduleId, List<SemanticRecord> files, Map<String, JavaFacts> inputs, MvcSemantics mvc) {
         int failed = 0;
         for (SemanticRecord file : files) {
             check.run();
@@ -77,6 +77,9 @@ final class JavaSemantics {
                 symbols.add(locate(symbol, "declaration", declaration.location()));
             }
             declarations.put(file.id(), symbols);
+            if (!facts.annotations().isEmpty()) {
+                mvc.contribute(symbols, facts.annotations());
+            }
         }
         for (SemanticRecord file : files) {
             check.run();

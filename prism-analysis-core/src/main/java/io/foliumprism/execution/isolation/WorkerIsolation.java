@@ -87,7 +87,7 @@ public final class WorkerIsolation {
         // 空白编译单元占一个字节，最小输入预算也可执行正对照
         ByteBuffer bytes = UTF_8.encode(" ");
         String probeId = CanonicalJson.hash(List.of("worker-probe", UUID.randomUUID().toString()));
-        Module probe = Module.project(UUID.randomUUID(), "module_" + probeId,
+        Module probe = Module.mvc(UUID.randomUUID(), "module_" + probeId,
                 List.of(new Slot("file_" + probeId, "JAVA", bytes)));
         try {
             session.transfer(probe, () -> {});

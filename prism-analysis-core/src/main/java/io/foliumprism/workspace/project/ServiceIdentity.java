@@ -35,10 +35,12 @@ final class ServiceIdentity {
     /**
      * 只用完整、无冲突的投影推定自动名称。人工绑定优先，覆盖时仍保留各配置及直接证据
      * 调用方按仓传入同一版本的配置文件，逐条接收贡献并检查预算和取消
+     *
+     * @return 本仓稳定服务标识，缺少服务名时仍可用于归属控制器
      */
-    static void contribute(ModelVersion version, SemanticRecord repository, SemanticRecord module,
-                           String environment, String binding, ConfigCoverage coverage, List<SemanticRecord> configs,
-                           Consumer<SemanticRecord> add) {
+    static String contribute(ModelVersion version, SemanticRecord repository, SemanticRecord module,
+                             String environment, String binding, ConfigCoverage coverage, List<SemanticRecord> configs,
+                             Consumer<SemanticRecord> add) {
         if (!version.equals(repository.version()) || !version.equals(module.version())
                 || !(repository.fact() instanceof Repository repo) || !(module.fact() instanceof SourceModule source)
                 || !source.repositoryId().equals(repository.id())) {
@@ -119,6 +121,7 @@ final class ServiceIdentity {
         if (name == null) {
             add.accept(version.record(new ModelDiagnostic(id, UNKNOWN_SERVICE, RESOLVE, 0)));
         }
+        return id;
     }
 
     private static SemanticRecord configure(ModelVersion version, Configuration config, SourceEvidence evidence,
