@@ -4,11 +4,13 @@ import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.WorkerProcess;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.execution.protocol.WorkerProtocol;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
 import io.foliumprism.model.evidence.EvidenceSource.Location;
+import io.foliumprism.model.evidence.SourceEvidence;
 import io.foliumprism.model.symbol.enums.SymbolKind;
 import io.foliumprism.workspace.enums.ConfigIssue;
 import io.foliumprism.workspace.enums.ProjectionState;
@@ -17,15 +19,21 @@ import io.foliumprism.workspace.input.JavaFacts;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
@@ -35,6 +43,192 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 @Timeout(35)
 class WorkerProtocolIT {
+
+    /**
+     * 对同一批混合槽位分别派发四项能力的全部子集
+     * 两种框架各自只补 Java，故 16 个请求对应 10 种实际组合
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "", "JAVA", "SPRING_MVC", "JAVA SPRING_MVC",
+            "OPEN_FEIGN", "JAVA OPEN_FEIGN", "SPRING_MVC OPEN_FEIGN", "JAVA SPRING_MVC OPEN_FEIGN",
+            "CONFIG", "CONFIG JAVA", "CONFIG SPRING_MVC", "CONFIG JAVA SPRING_MVC",
+            "CONFIG OPEN_FEIGN", "CONFIG JAVA OPEN_FEIGN", "CONFIG SPRING_MVC OPEN_FEIGN",
+            "CONFIG JAVA SPRING_MVC OPEN_FEIGN"
+    })
+    void prismLinkIsolatesMixedInputsByRequestedCapabilities(String ids, @TempDir Path directory) throws Exception {
+        ProbeDistributionIT.checkStagedJars();
+        Set<String> requested = ids.isEmpty() ? Set.of() : Set.of(ids.split(" "));
+        boolean mvc = requested.contains("SPRING_MVC");
+        boolean feign = requested.contains("OPEN_FEIGN");
+        Set<String> expected = new HashSet<>(requested);
+        if (mvc || feign) {
+            expected.add("JAVA");
+        }
+        AnalysisPlan plan = AnalysisPlan.request(requested);
+        assertEquals(expected, plan.enabled());
+
+        Slot mixed = slot("1", "JAVA", """
+                import org.springframework.cloud.openfeign.FeignClient;
+                import org.springframework.web.bind.annotation.GetMapping;
+                import org.springframework.web.bind.annotation.RestController;
+                @FeignClient(name = "catalog")
+                interface Client { @GetMapping("/items") void find(); }
+                @RestController
+                class Products { @GetMapping("/items") void read() {} }
+                """);
+        Slot config = slot("2", "PROPERTIES", "spring.application.name=orders");
+        Slot caller = slot("3", "JAVA", "class Orders { void load(Client client) { client.find(); } }");
+        Slot broken = slot("4", "JAVA", "class Bad {");
+        Slot invalid = slot("5", "YAML", "spring: &anchor {}");
+        List<Slot> slots = List.of(mixed, config, caller, broken, invalid);
+        String moduleId = "module_" + "a".repeat(64);
+        WorkerProtocol.Delivery result = analyze(directory, Module.prismLink(UUID.randomUUID(), moduleId, slots, plan));
+        if (requested.contains("CONFIG")) {
+            assertEquals(Set.of(config.fileId(), invalid.fileId()), result.projections().keySet());
+            assertEquals("orders", result.projections().get(config.fileId()).fields().getFirst().publicValue());
+            assertEquals(ConfigIssue.UNSAFE, result.projections().get(invalid.fileId()).issue());
+        } else {
+            assertTrue(result.projections().isEmpty());
+        }
+        if (!expected.contains("JAVA")) {
+            assertTrue(result.javaFacts().isEmpty());
+            return;
+        }
+        assertEquals(Set.of(mixed.fileId(), caller.fileId(), broken.fileId()), result.javaFacts().keySet());
+        assertTrue(result.javaFacts().get(broken.fileId()).failed());
+        JavaFacts facts = result.javaFacts().get(mixed.fileId());
+        JavaFacts.Call call = result.javaFacts().get(caller.fileId()).calls().getFirst();
+        assertEquals("", call.reason());
+        JavaFacts.Target target = call.targets().getFirst();
+        assertEquals(mixed.fileId(), target.file());
+        assertEquals("find", facts.declarations().get(target.declaration()).name());
+        List<String> annotations = new ArrayList<>();
+        if (feign) {
+            annotations.addAll(List.of("Client.FeignClient", "find.GetMapping"));
+        }
+        if (mvc) {
+            annotations.addAll(List.of("Products.RestController", "read.GetMapping"));
+        }
+        assertEquals(annotations, facts.annotations().stream()
+                .map(item -> facts.declarations().get(item.declaration()).name() + "." + item.name()).toList());
+        if (requested.size() == 4) {
+            WorkerProtocol.Delivery legacy = analyze(directory, Module.feign(UUID.randomUUID(), moduleId, slots));
+            assertEquals(legacy.javaFacts().keySet(), result.javaFacts().keySet());
+            legacy.javaFacts().forEach((file, old) -> assertJavaFacts(file, old, result.javaFacts().get(file)));
+            for (Slot slot : List.of(config, invalid)) {
+                FileFingerprint old = legacy.projections().get(slot.fileId());
+                FileFingerprint current = result.projections().get(slot.fileId());
+                assertEquals(old.kind(), current.kind());
+                assertEquals(old.issue(), current.issue());
+                assertEquals(old.fields(), current.fields());
+                assertEquals(old.digest(), current.digest());
+                assertEquals(old.byteLength(), current.byteLength());
+                for (FileFingerprint.Field field : old.fields()) {
+                    assertEquals(old.range(field.ordinal()), current.range(field.ordinal()));
+                }
+            }
+        }
+    }
+
+    /**
+     * 两次交付分别核验并创建位置对象，逐项比较有序事实及其证据值
+     */
+    private static void assertJavaFacts(String file, JavaFacts expected, JavaFacts actual) {
+        assertEquals(expected.failed(), actual.failed());
+        assertEquals(expected.diagnostics(), actual.diagnostics());
+        assertRows(expected.declarations(), actual.declarations(), (left, right) -> {
+            assertEquals(left.kind(), right.kind());
+            assertEquals(left.owner(), right.owner());
+            assertEquals(left.name(), right.name());
+            assertEquals(left.signature(), right.signature());
+            assertEquals(left.binding(), right.binding());
+            assertLocation(file, left.location(), right.location());
+        });
+        assertRows(expected.calls(), actual.calls(), (left, right) -> {
+            assertEquals(left.caller(), right.caller());
+            assertEquals(left.anchor(), right.anchor());
+            assertEquals(left.ordinal(), right.ordinal());
+            assertEquals(left.receiver(), right.receiver());
+            assertEquals(left.name(), right.name());
+            assertEquals(left.arguments(), right.arguments());
+            assertEquals(left.reason(), right.reason());
+            assertEquals(left.targets(), right.targets());
+            assertLocation(file, left.location(), right.location());
+        });
+        assertRows(expected.annotations(), actual.annotations(), (left, right) -> {
+            assertEquals(left.declaration(), right.declaration());
+            assertEquals(left.name(), right.name());
+            assertEquals(left.ordinal(), right.ordinal());
+            assertLocation(file, left.location(), right.location());
+            assertLocation(file, left.imported(), right.imported());
+            assertRows(left.attributes(), right.attributes(), (attribute, other) -> {
+                assertEquals(attribute.key(), other.key());
+                assertEquals(attribute.value(), other.value());
+                assertEquals(attribute.restricted(), other.restricted());
+                assertLocation(file, attribute.location(), other.location());
+                assertRows(attribute.sources(), other.sources(), (a, b) -> assertLocation(file, a, b));
+            });
+        });
+    }
+
+    private static <T> void assertRows(List<T> expected, List<T> actual, BiConsumer<T, T> compare) {
+        assertEquals(expected.size(), actual.size());
+        for (int index = 0; index < expected.size(); index++) {
+            compare.accept(expected.get(index), actual.get(index));
+        }
+    }
+
+    private static void assertLocation(String file, Location expected, Location actual) {
+        if (expected == null || actual == null) {
+            assertSame(expected, actual);
+            return;
+        }
+        // 为两次核验赋予相同的证据归属，比较真实来源、文件标识、指纹、行号与偏移
+        SourceEvidence left = expected.evidence(file, "comparison", 0);
+        SourceEvidence right = actual.evidence(file, "comparison", 0);
+        assertEquals(left.origin(), right.origin());
+        assertEquals(left.location(), right.location());
+    }
+
+    @Test
+    void verifiesNestedClientsAndSubsequentMethodsInAnAnnotatedRecord(@TempDir Path directory) throws Exception {
+        String source = """
+                package catalog;
+                import org.springframework.cloud.openfeign.FeignClient;
+                import org.springframework.web.bind.annotation.GetMapping;
+                import org.springframework.web.bind.annotation.RestController;
+                @RestController
+                record Items(@SuppressWarnings({"unused", "deprecation"}) String name) {
+                    @FeignClient(name = "orders")
+                    interface Client {
+                        @GetMapping("/orders") void fetch();
+                    }
+                    @GetMapping("/items") void list() {}
+                }
+                """;
+        Slot slot = slot("1", "JAVA", source);
+        Module module = Module.prismLink(UUID.randomUUID(), "module_" + "a".repeat(64), List.of(slot),
+                AnalysisPlan.request(Set.of("SPRING_MVC", "OPEN_FEIGN")));
+        JavaFacts facts = analyze(directory, module).javaFacts().get(slot.fileId());
+        assertFalse(facts.failed());
+        assertEquals(List.of("RestController", "FeignClient", "GetMapping", "GetMapping"),
+                facts.annotations().stream().map(JavaFacts.Annotation::name).toList());
+        assertEquals(List.of("catalog.Items.Client", "catalog.Items"), facts.annotations().stream()
+                .filter(item -> item.name().equals("GetMapping"))
+                .map(item -> facts.declarations().get(item.declaration()).owner()).toList());
+    }
+
+    private static WorkerProtocol.Delivery analyze(Path directory, Module module) throws Exception {
+        AtomicReference<WorkerProtocol.Delivery> staged = new AtomicReference<>();
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
+            WorkerProcess.run(resources, () -> start(directory), (fromWorker, toWorker) ->
+                    staged.set(WorkerProtocol.analyze(module, fromWorker, toWorker, () -> {},
+                            TaskBudget.defaults(), bytes -> true)), () -> {},
+                    TimeUnit.SECONDS.toNanos(15), TimeUnit.SECONDS.toNanos(2), 0);
+        }
+        return staged.get();
+    }
 
     @Test
     void stagedWorkerVerifiesMultipleReadOnlySlotsWithoutLeakingContent(@TempDir Path directory) throws Exception {
@@ -136,14 +330,7 @@ class WorkerProtocolIT {
         List<Slot> slots = List.of(caller, config, broken, target, conflicts);
         for (List<Slot> order : List.of(slots, slots.reversed())) {
             Module module = Module.project(UUID.randomUUID(), "module_" + "a".repeat(64), order);
-            AtomicReference<WorkerProtocol.Delivery> staged = new AtomicReference<>();
-            try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
-                WorkerProcess.run(resources, () -> start(directory), (fromWorker, toWorker) ->
-                        staged.set(WorkerProtocol.analyze(module, fromWorker, toWorker, () -> {},
-                                TaskBudget.defaults(), bytes -> true)), () -> {},
-                        TimeUnit.SECONDS.toNanos(15), TimeUnit.SECONDS.toNanos(2), 0);
-            }
-            WorkerProtocol.Delivery result = staged.get();
+            WorkerProtocol.Delivery result = analyze(directory, module);
             assertEquals("orders", result.projections().get(config.fileId()).fields().getFirst().publicValue());
             assertTrue(result.javaFacts().get(broken.fileId()).failed());
             List<JavaFacts.Call> uncertain = result.javaFacts().get(conflicts.fileId()).calls();
@@ -204,14 +391,7 @@ class WorkerProtocolIT {
                 }
                 """);
         Module module = Module.mvc(UUID.randomUUID(), "module_" + "a".repeat(64), List.of(java, config, sameName));
-        AtomicReference<WorkerProtocol.Delivery> staged = new AtomicReference<>();
-        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
-            WorkerProcess.run(resources, () -> start(directory), (fromWorker, toWorker) ->
-                    staged.set(WorkerProtocol.analyze(module, fromWorker, toWorker, () -> {},
-                            TaskBudget.defaults(), bytes -> true)), () -> {},
-                    TimeUnit.SECONDS.toNanos(15), TimeUnit.SECONDS.toNanos(2), 0);
-        }
-        WorkerProtocol.Delivery result = staged.get();
+        WorkerProtocol.Delivery result = analyze(directory, module);
         assertEquals("products", result.projections().get(config.fileId()).fields().getFirst().publicValue());
         JavaFacts facts = result.javaFacts().get(java.fileId());
         List<JavaFacts.Annotation> annotations = facts.annotations();
@@ -283,14 +463,7 @@ class WorkerProtocolIT {
         Slot config = slot("2", "PROPERTIES", "spring.application.name=orders");
         Slot sibling = slot("3", "JAVA", "@interface FeignClient {} @FeignClient interface Fake {}");
         Module module = Module.feign(UUID.randomUUID(), "module_" + "a".repeat(64), List.of(java, config, sibling));
-        AtomicReference<WorkerProtocol.Delivery> staged = new AtomicReference<>();
-        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
-            WorkerProcess.run(resources, () -> start(directory), (fromWorker, toWorker) ->
-                    staged.set(WorkerProtocol.analyze(module, fromWorker, toWorker, () -> {},
-                            TaskBudget.defaults(), bytes -> true)), () -> {},
-                    TimeUnit.SECONDS.toNanos(15), TimeUnit.SECONDS.toNanos(2), 0);
-        }
-        WorkerProtocol.Delivery result = staged.get();
+        WorkerProtocol.Delivery result = analyze(directory, module);
         assertEquals("orders", result.projections().get(config.fileId()).fields().getFirst().publicValue());
         assertTrue(result.javaFacts().get(sibling.fileId()).annotations().isEmpty());
         JavaFacts facts = result.javaFacts().get(java.fileId());
