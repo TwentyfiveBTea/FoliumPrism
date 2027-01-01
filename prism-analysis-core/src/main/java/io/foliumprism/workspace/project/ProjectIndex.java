@@ -15,9 +15,11 @@ import io.foliumprism.model.enums.RecordType;
 import io.foliumprism.model.graph.SemanticGraph;
 import io.foliumprism.workspace.access.ProjectInput;
 import io.foliumprism.workspace.enums.DiscoveryReason;
+import io.foliumprism.workspace.enums.FingerprintKind;
 import io.foliumprism.workspace.git.GitState;
 
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +34,7 @@ public final class ProjectIndex {
     private record ServiceName(String environment, String name) {}
 
     private final SemanticGraph graph;
+    private final Map<TaskCode, Integer> failures = new EnumMap<>(TaskCode.class);
     private final Map<String, Set<DiscoveryReason>> gaps = new HashMap<>();
     private final Map<ServiceName, List<SemanticRecord>> services = new HashMap<>();
     private final Map<String, List<SemanticRecord>> sources = new HashMap<>();
@@ -134,6 +137,9 @@ public final class ProjectIndex {
                 visible.add(file);
             } else {
                 configs.add(file);
+                if (entry.fingerprint().kind() == FingerprintKind.UNAVAILABLE && entry.fingerprint().issue() != null) {
+                    failures.merge(entry.fingerprint().issue().code(), 1, Integer::sum);
+                }
             }
         }
         sources.put(module.id(), List.copyOf(visible));
@@ -150,10 +156,24 @@ public final class ProjectIndex {
     }
 
     /**
-     * 仅统计已归入模块的源码及配置，工程交付与任务进度使用同一口径
+     * 仅统计已归属但整文件解析失败的配置，未解字段仍是有效输入
+     */
+    public Map<TaskCode, Integer> configurationFailures() {
+        return Map.copyOf(failures);
+    }
+
+    /**
+     * 统计已归入模块的源码及配置，包含整文件解析失败的配置。交付判断和成功数使用 {@link #usableFileCount()}
      */
     public int ownedFileCount() {
         return graph.count(RecordType.FILE);
+    }
+
+    /**
+     * 从模块归属数中扣除整文件解析失败，统一控制工程交付和任务回执
+     */
+    public int usableFileCount() {
+        return ownedFileCount() - failures.values().stream().mapToInt(Integer::intValue).sum();
     }
 
     /**

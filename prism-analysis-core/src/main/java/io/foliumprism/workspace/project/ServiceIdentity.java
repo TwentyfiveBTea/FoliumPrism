@@ -16,6 +16,7 @@ import java.util.function.Consumer;
 import static io.foliumprism.api.task.enums.TaskCode.BINDING_CONFLICT;
 import static io.foliumprism.api.task.enums.TaskCode.MISSING_CONFIG;
 import static io.foliumprism.api.task.enums.TaskCode.UNKNOWN_SERVICE;
+import static io.foliumprism.api.task.enums.TaskStage.PARSE;
 import static io.foliumprism.api.task.enums.TaskStage.RESOLVE;
 import static io.foliumprism.model.enums.Dimension.LOCATION;
 import static io.foliumprism.model.enums.RelationKind.CONFIGURES;
@@ -65,7 +66,10 @@ final class ServiceIdentity {
                 missing.add(new Basis.Dependency(record, LOCATION));
                 if (fingerprint.kind() == UNAVAILABLE) {
                     incomplete = true;
-                    add.accept(version.record(new ModelDiagnostic(record.id(), MISSING_CONFIG, RESOLVE, 0)));
+                    ModelDiagnostic diagnostic = fingerprint.issue() == null
+                            ? new ModelDiagnostic(record.id(), MISSING_CONFIG, RESOLVE, 0)
+                            : new ModelDiagnostic(record.id(), fingerprint.issue().code(), PARSE, 0);
+                    add.accept(version.record(diagnostic));
                 }
                 continue;
             }
@@ -84,7 +88,11 @@ final class ServiceIdentity {
                 // 每条配置记录各自拥有一份名称证据，字段在文件中的顺序只用于定位
                 SourceEvidence evidence = EvidenceSource.projected(record.id(), fingerprint, field.ordinal(),
                         config.id(version.workspace()), "name", 0);
-                inputs.add(configure(version, config, evidence, add));
+                SemanticRecord declaration = configure(version, config, evidence, add);
+                inputs.add(declaration);
+                if (fingerprint.issue() != null && field.state() != CONFLICT) {
+                    add.accept(version.record(new ModelDiagnostic(declaration.id(), fingerprint.issue().code(), PARSE, 0)));
+                }
             }
         }
         if (conflict) {

@@ -1,6 +1,7 @@
 package io.foliumprism.workspace.project;
 
 import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.model.*;
 import io.foliumprism.model.diagnostic.ModelDiagnostic;
 import io.foliumprism.model.evidence.EvidenceSource;
@@ -8,12 +9,15 @@ import io.foliumprism.model.evidence.SourceEvidence;
 import io.foliumprism.model.evidence.enums.EvidenceOrigin;
 import io.foliumprism.model.graph.SemanticGraph;
 import io.foliumprism.model.relation.Relation;
+import io.foliumprism.workspace.enums.ConfigIssue;
 import io.foliumprism.workspace.enums.ProjectionState;
 import io.foliumprism.workspace.exception.WorkspaceException;
 import io.foliumprism.workspace.input.FileFingerprint;
 import io.foliumprism.workspace.input.FileFingerprint.Field;
 import io.foliumprism.workspace.input.SourceText;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -22,6 +26,7 @@ import java.util.UUID;
 import static io.foliumprism.api.task.enums.TaskCode.BINDING_CONFLICT;
 import static io.foliumprism.api.task.enums.TaskCode.MISSING_CONFIG;
 import static io.foliumprism.api.task.enums.TaskCode.UNKNOWN_SERVICE;
+import static io.foliumprism.api.task.enums.TaskStage.PARSE;
 import static io.foliumprism.api.task.enums.TaskStage.RESOLVE;
 import static io.foliumprism.model.enums.Dimension.LOCATION;
 import static io.foliumprism.model.enums.RecordType.CONFIG;
@@ -263,6 +268,51 @@ class ServiceIdentityTest {
         SemanticGraph manual = graph("local", "Store", List.of(unavailable));
         assertEquals(List.of("Store"), ((Service) manual.records(SERVICE).getFirst().fact()).names());
         assertEquals(1, manual.diagnosticCounts().get(MISSING_CONFIG));
+        assertFalse(manual.diagnosticCounts().containsKey(UNKNOWN_SERVICE));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"OVERLAY, UNRESOLVED_REFERENCE", "INVALID, SYNTAX_ERROR", "LIMIT, FILE_LIMIT",
+            "DUPLICATE, BINDING_CONFLICT", "UNSUPPORTED, UNRESOLVED_REFERENCE", "UNSAFE, SYNTAX_ERROR"})
+    void rejectedFilesBlockAutomaticSelectionButKeepExplicitChoicesAndTheirCauses(ConfigIssue issue, TaskCode expected)
+            throws WorkspaceException {
+        SemanticRecord known = projected("app.yml", KNOWN, "Shop");
+        SemanticRecord rejected = file("other.yaml", FileFingerprint.unavailable(issue));
+        SemanticGraph manual = graph("local", "Store", List.of(known, rejected));
+        SemanticGraph automatic = graph("local", null, List.of(rejected, known));
+        String id = manual.records(SERVICE).getFirst().id();
+        assertEquals(List.of("Store"), ((Service) manual.get(id).fact()).names());
+        assertTrue(((Service) automatic.get(id).fact()).names().isEmpty());
+        assertEquals(1, automatic.diagnosticCounts().get(UNKNOWN_SERVICE));
+        assertFalse(automatic.diagnosticCounts().containsKey(MISSING_CONFIG));
+        for (SemanticGraph result : List.of(manual, automatic)) {
+            assertTrue(result.diagnostics().contains(new ModelDiagnostic(rejected.id(), expected, PARSE, 0)));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"REFERENCE, MISSING_CONFIG, ${name}", "DEFAULT, UNRESOLVED_REFERENCE, ${name:store}",
+            "NESTED, UNRESOLVED_REFERENCE, ${name:${other}}", "DYNAMIC, UNRESOLVED_REFERENCE, #{name}",
+            "EMPTY, MISSING_CONFIG, ''", "PRIVATE, UNRESOLVED_REFERENCE, synthetic_secret",
+            "UNSUPPORTED, UNRESOLVED_REFERENCE, two words"})
+    void unresolvedFieldsKeepTheirOwnDiagnosticAndEvidenceEvenAfterOverride(ConfigIssue issue, TaskCode expected,
+            String value) throws WorkspaceException {
+        ProjectionState state = issue == ConfigIssue.PRIVATE ? RESTRICTED : UNKNOWN;
+        String raw = "spring.application.name: " + value;
+        Field field = new Field("spring.application.name", 0, state, null, 0, raw.length());
+        FileFingerprint fingerprint = FileFingerprint.project(SourceText.decode(UTF_8.encode(raw)), List.of(field), issue);
+        SemanticRecord projected = file("app.yml", fingerprint);
+        SemanticGraph automatic = graph("local", null, List.of(projected));
+        SemanticGraph manual = graph("local", "Store", List.of(projected));
+        SemanticRecord declaration = automatic.records(CONFIG).getFirst();
+        assertFalse(declaration.fact().data().containsKey("public_value"));
+        for (SemanticGraph result : List.of(automatic, manual)) {
+            assertTrue(result.diagnostics().contains(new ModelDiagnostic(declaration.id(), expected, PARSE, 0)));
+            assertEquals(1, result.sources(declaration.id()).size());
+            assertEquals(declaration.revision(), result.get(declaration.id()).revision());
+            assertEquals(declaration.fact(), result.get(declaration.id()).fact());
+        }
+        assertEquals(1, automatic.diagnosticCounts().get(UNKNOWN_SERVICE));
         assertFalse(manual.diagnosticCounts().containsKey(UNKNOWN_SERVICE));
     }
 
