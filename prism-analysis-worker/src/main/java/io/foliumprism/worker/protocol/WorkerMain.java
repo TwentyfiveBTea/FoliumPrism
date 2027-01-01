@@ -1,7 +1,6 @@
 package io.foliumprism.worker.protocol;
 
-import io.foliumprism.worker.config.ConfigProjection;
-import io.foliumprism.worker.java.JavaProjection;
+import io.foliumprism.worker.protocol.CapabilityRegistry.Capability;
 import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.json.JsonFactory;
@@ -22,9 +21,11 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,12 +36,14 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
  * 每个受限进程只接收一个模块。封口后只按槽位访问内存副本，不接收任何宿主路径
- * 按握手能力选择输入核验、配置提取、模块内 Java 与配置联合提取及可选的 MVC 和 Feign 证据
+ * 按握手能力调度受信提取器，未选取对应能力时只核验输入
  */
 public final class WorkerMain {
 
-    private static final String MVC = "MVC_V1";
-    private static final String FEIGN = "FEIGN_V1";
+    private static final String PROTOCOL = "PrismLink";
+    private static final int VERSION = 1;
+    // HELLO 根对象、能力列表和名称版本对
+    private static final int MAX_INPUT_DEPTH = 3;
     private static final int MEMORY_EXIT = 3;
     private static final int MAX_FRAME_BYTES = 1024 * 1024;
     private static final int MAX_INPUT_BYTES = 128 * 1024 * 1024;
@@ -50,10 +53,12 @@ public final class WorkerMain {
     private static final int CONFIG_BYTES = 256 * 1024;
     static final Map<String, Integer> INPUT_LIMITS = Map.of("JAVA", JAVA_BYTES, "YAML", CONFIG_BYTES,
             "PROPERTIES", CONFIG_BYTES);
+    private static final Set<String> RESERVED = Set.of("task", "module", "channel", "type", "seq",
+            "capability", "code", "slot", "file", "payload");
     private static final int MAX_STRING_BYTES = 128 * 1024;
     private static final int CHUNK_BYTES = MAX_STRING_BYTES / 4 * 3;
     private static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
-                    .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(1)
+                    .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(MAX_INPUT_DEPTH)
                             .maxNameLength(32).maxStringLength(MAX_STRING_BYTES).maxNumberLength(10).build())
                     .build())
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -65,14 +70,19 @@ public final class WorkerMain {
     private final InputStream input;
     private final OutputStream output;
     private final MessageDigest inputs = digest();
+    private final MessageDigest results = digest();
     private final Map<String, String> identity;
-    private final String capability;
+    private final LegacyProtocol legacy;
+    private final Map<String, Capability> selected;
     private final int frameLimit;
     private final int byteLimit;
     private int received;
     private int sent;
+    private int facts;
+    private int problems;
+    private int rejectedInputs;
 
-    private WorkerMain(InputStream input, OutputStream output) throws IOException {
+    private WorkerMain(InputStream input, OutputStream output, CapabilityRegistry registry) throws IOException {
         this.input = new BufferedInputStream(input);
         this.output = output;
         Map<?, ?> hello = read(MAX_FRAME_BYTES);
@@ -85,10 +95,17 @@ public final class WorkerMain {
         frameLimit = number(hello, "frame_bytes");
         byteLimit = number(hello, "input_bytes");
         require(frameLimit <= MAX_FRAME_BYTES && byteLimit <= MAX_INPUT_BYTES && JSON.writeValueAsBytes(hello).length < frameLimit);
-        validate(hello, "HELLO", 4);
-        capability = text(hello, "capability");
-        require(Set.of("VERIFY_INPUT", "CONFIG_V1", "PROJECT_V1", MVC, FEIGN).contains(capability)
-                && number(hello, "worker_protocol") == 1);
+        if (hello.containsKey("protocol")) {
+            validate(hello, "HELLO", 5);
+            require(PROTOCOL.equals(hello.get("protocol")) && number(hello, "version") == VERSION);
+            selected = registry.select(hello.get("capabilities"));
+            legacy = null;
+        } else {
+            validate(hello, "HELLO", 4);
+            require(number(hello, "worker_protocol") == LegacyProtocol.VERSION);
+            legacy = new LegacyProtocol(text(hello, "capability"));
+            selected = legacy.select(registry);
+        }
     }
 
     /**
@@ -118,8 +135,12 @@ public final class WorkerMain {
     }
 
     static void exchange(InputStream input, OutputStream output) throws IOException {
+        exchange(input, output, CapabilityRegistry.BUILTIN);
+    }
+
+    static void exchange(InputStream input, OutputStream output, CapabilityRegistry registry) throws IOException {
         try {
-            new WorkerMain(input, output).run();
+            new WorkerMain(input, output, registry).run();
         } catch (InterruptedIOException cancelled) {
             throw new InterruptedIOException("工作进程已取消");
         } catch (RuntimeException | IOException failure) {
@@ -128,8 +149,9 @@ public final class WorkerMain {
     }
 
     private void run() throws IOException {
-        send("READY", Map.of("worker_protocol", 1, "capability", capability,
-                "java", Runtime.version().toString()), null);
+        send("READY", legacy != null ? legacy.ready() : Map.of("protocol", PROTOCOL, "version", VERSION,
+                "java", Runtime.version().toString(), "capabilities",
+                selected.keySet().stream().sorted().map(id -> List.of(id, selected.get(id).version())).toList()), null);
         Map<?, ?> begin = receive("BEGIN", 2);
         int count = number(begin, "files");
         require(count > 0 && count <= MAX_FILES && number(begin, "language") == 21);
@@ -181,51 +203,68 @@ public final class WorkerMain {
     }
 
     /**
-     * 封口后才能在同一类型环境解析模块内全部 Java 文件。响应仍严格按输入槽位顺序输出
+     * 同类槽位按提取器分组。共享提取器只初始化一次，按输入槽位顺序输出并统一封口
      */
     private void acknowledge(List<Slot> slots) throws IOException {
-        boolean project = "PROJECT_V1".equals(capability) || MVC.equals(capability) || FEIGN.equals(capability);
-        Map<String, JavaProjection> language = project ? analyze(slots) : Map.of();
-        MessageDigest results = digest();
-        int completed = 0;
-        int problems = 0;
-        int rejectedInputs = 0;
-        int facts = 0;
+        Map<String, List<Plan>> plans = new LinkedHashMap<>();
         for (Slot slot : slots) {
-            completed++;
-            if (project && "JAVA".equals(slot.kind())) {
-                JavaProjection projection = language.get(slot.file());
-                if (projection.failed()) {
-                    problems++;
-                    send("PROBLEM", Map.of("code", "JAVA_REJECTED", "slot", completed, "file", slot.file(),
-                            "reason", "SYNTAX_ERROR"), results);
-                } else {
-                    language(slot, completed, projection, results);
-                    facts += projection.declarations().size() + projection.calls().size()
-                            + projection.annotations().size() + 1;
-                }
-            } else if ((project || "CONFIG_V1".equals(capability)) && !"JAVA".equals(slot.kind())) {
-                ConfigProjection projection = ConfigProjection.read(slot.kind(), slot.content(), WorkerMain::check);
-                if (projection.problem() != null) {
-                    // 每份配置至多一条拒绝帧，不占用致命输入拒绝额度
-                    problems++;
-                    send("PROBLEM", Map.of("code", "CONFIG_REJECTED", "slot", completed, "file", slot.file(),
-                            "reason", projection.problem()), results);
-                } else {
-                    configuration(slot, completed, projection, results);
-                    facts += projection.fields().size() + 1;
-                }
-            } else if (verify(slot, completed, results)) {
-                facts++;
-            } else {
-                require(++rejectedInputs <= MAX_DIAGNOSTICS);
-                problems++;
-                send("PROBLEM", Map.of("code", "INPUT_REJECTED", "slot", completed, "file", slot.file()), results);
+            check();
+            if (!plans.containsKey(slot.kind())) {
+                plans.put(slot.kind(), prepare(slot.kind(), slots));
+            }
+        }
+        int completed = 0;
+        for (Slot slot : slots) {
+            check();
+            int index = ++completed;
+            List<Plan> active = plans.get(slot.kind());
+            if (active.isEmpty()) {
+                verify(slot, index);
+            }
+            for (Plan plan : active) {
+                plan.prepared().emit(slot.file(), (type, id, code, payload) -> {
+                    check();
+                    require(plan.capabilities().contains(id));
+                    Capability capability = selected.get(id);
+                    require("FACT".equals(type) && capability.facts().contains(code)
+                            || "PROBLEM".equals(type) && capability.problems().contains(code));
+                    result(slot, index, type, id, code, payload);
+                });
             }
             send("PROGRESS", Map.of("completed", completed), null);
         }
         send("DONE", Map.of("facts", facts, "problems", problems, "sha256", finish(results)), null);
     }
+
+    /**
+     * 按依赖顺序合并共享提取器的能力。每组只获得同类输入的独立只读游标，
+     * 共同使用 Java 类型环境的能力因此只准备一次，彼此独立的提取器不会改变对方的读取位置
+     */
+    private List<Plan> prepare(String kind, List<Slot> slots) throws IOException {
+        Map<Extractor, Set<String>> groups = new LinkedHashMap<>();
+        for (Capability capability : selected.values()) {
+            if (capability.inputKinds().contains(kind)) {
+                Extractor extractor = legacy == null ? capability.extractor() : legacy.extractor(capability);
+                groups.computeIfAbsent(extractor, key -> new LinkedHashSet<>()).add(capability.id());
+            }
+        }
+        List<Plan> plans = new ArrayList<>();
+        for (Map.Entry<Extractor, Set<String>> group : groups.entrySet()) {
+            Map<String, ByteBuffer> sources = new LinkedHashMap<>();
+            for (Slot slot : slots) {
+                check();
+                if (kind.equals(slot.kind())) {
+                    sources.put(slot.file(), slot.content().asReadOnlyBuffer());
+                }
+            }
+            Set<String> ids = Set.copyOf(group.getValue());
+            plans.add(new Plan(ids, group.getKey().prepare(kind, Collections.unmodifiableMap(sources),
+                    ids, WorkerMain::check)));
+        }
+        return plans;
+    }
+
+    private record Plan(Set<String> capabilities, Extractor.Prepared prepared) {}
 
     private static void check() {
         if (Thread.currentThread().isInterrupted()) {
@@ -233,105 +272,38 @@ public final class WorkerMain {
         }
     }
 
-    private Map<String, JavaProjection> analyze(List<Slot> slots) throws IOException {
-        Map<String, ByteBuffer> sources = new LinkedHashMap<>();
-        for (Slot slot : slots) {
-            if ("JAVA".equals(slot.kind())) {
-                sources.put(slot.file(), slot.content().asReadOnlyBuffer());
-            }
-        }
-        Map<String, JavaProjection> result = switch (capability) {
-            case FEIGN -> JavaProjection.readFeign(sources, WorkerMain::check);
-            case MVC -> JavaProjection.readMvc(sources, WorkerMain::check);
-            default -> JavaProjection.read(sources, WorkerMain::check);
-        };
-        require(result.keySet().equals(sources.keySet()));
-        return result;
-    }
-
-    /**
-     * 声明和调用各占一帧。引用只携带本模块逻辑文件标识和声明序号，不传源码片段或 JDT 对象
-     */
-    private void language(Slot slot, int index, JavaProjection projection, MessageDigest digest) throws IOException {
-        for (JavaProjection.Declaration declaration : projection.declarations()) {
-            check();
-            Map<String, Object> data = new TreeMap<>(Map.of("file", slot.file(), "slot", index,
-                    "code", "JAVA_DECLARATION",
-                    "kind", declaration.kind(), "owner", declaration.owner(), "name", declaration.name(),
-                    "signature", declaration.signature(), "binding", declaration.binding(),
-                    "start", declaration.start(), "end", declaration.end()));
-            data.put("evidence", List.of(declaration.evidenceStart(), declaration.evidenceEnd()));
-            send("FACT", data, digest);
-        }
-        for (JavaProjection.Call call : projection.calls()) {
-            check();
-            Map<String, Object> data = new TreeMap<>(Map.of("file", slot.file(), "slot", index, "code", "JAVA_CALL",
-                    "caller", call.caller(), "ordinal", call.ordinal(), "receiver", call.receiver(),
-                    "name", call.name(), "arguments", call.arguments(), "start", call.start(), "end", call.end()));
-            data.put("reason", call.reason());
-            data.put("anchor", call.anchor().stream().map(step -> List.of(step.role(), step.index())).toList());
-            data.put("targets", call.targets().stream().map(target -> List.of(target.file(), target.declaration())).toList());
-            send("FACT", data, digest);
-        }
-        Map<String, Object> end = new TreeMap<>(Map.of("file", slot.file(), "slot", index, "code", "JAVA_END",
-                "declarations", projection.declarations().size(), "calls", projection.calls().size(),
-                "diagnostics", projection.diagnostics()));
-        if (MVC.equals(capability) || FEIGN.equals(capability)) {
-            for (JavaProjection.MvcAnnotation item : projection.annotations()) {
-                annotation(slot, index, item, digest);
-            }
-            end.put("annotations", projection.annotations().size());
-        }
-        send("FACT", end, digest);
-    }
-
-    /**
-     * 注解帧只携带白名单名称和同文件原文区间，属性及叶子顺序保持不变
-     */
-    private void annotation(Slot slot, int index, JavaProjection.MvcAnnotation item, MessageDigest digest)
-            throws IOException {
-        check();
-        List<List<?>> attributes = new ArrayList<>();
-        for (JavaProjection.Attribute attribute : item.attributes()) {
-            check();
-            attributes.add(List.of(attribute.key(), attribute.start(), attribute.end(), attribute.form(),
-                    attribute.leaves().stream().map(range -> List.of(range.start(), range.end())).toList()));
-        }
-        JavaProjection.Range source = item.source();
-        send("FACT", Map.of("file", slot.file(), "slot", index, "code", "MVC_ANNOTATION",
-                "declaration", item.declaration(), "annotation", item.annotation(),
-                "start", item.start(), "end", item.end(),
-                "source", source == null ? List.of() : List.of(source.start(), source.end()),
-                "attributes", attributes), digest);
-    }
-
-    private boolean verify(Slot slot, int completed, MessageDigest results) throws IOException {
+    private void verify(Slot slot, int index) throws IOException {
+        int length;
         try {
-            int length = UTF_8.newDecoder().decode(slot.content().asReadOnlyBuffer()).length();
-            send("FACT", Map.of("code", "INPUT_VERIFIED", "slot", completed, "file", slot.file(),
-                    "start", 0, "end", "JAVA".equals(slot.kind()) ? length : 0), results);
-            return true;
+            length = UTF_8.newDecoder().decode(slot.content().asReadOnlyBuffer()).length();
         } catch (CharacterCodingException invalid) {
-            return false;
+            require(++rejectedInputs <= MAX_DIAGNOSTICS);
+            result(slot, index, "PROBLEM", "INPUT", "INPUT_REJECTED", Map.of());
+            return;
         }
+        result(slot, index, "FACT", "INPUT", "INPUT_VERIFIED", Map.of("start", 0,
+                "end", "JAVA".equals(slot.kind()) ? length : 0));
     }
 
     /**
-     * 每条声明独占一帧。文件结束事实覆盖空投影并封闭声明数量，拒绝时不发送部分字段
+     * 只对实际发送的事实和问题计数与摘要。槽位和文件身份始终由已封口的输入决定
      */
-    private void configuration(Slot slot, int index, ConfigProjection projection, MessageDigest results)
+    private void result(Slot slot, int index, String type, String id, String code, Map<String, ?> payload)
             throws IOException {
-        for (ConfigProjection.Field field : projection.fields()) {
-            Map<String, Object> data = new TreeMap<>(Map.of("code", "CONFIG_FIELD", "slot", index,
-                    "file", slot.file(), "key", "spring.application.name", "ordinal", field.ordinal(),
-                    "state", field.state(), "reason", field.reason(), "start", field.start(), "end", field.end()));
-            if (field.publicValue() != null) {
-                data.put("value", field.publicValue());
-            }
-            send("FACT", data, results);
+        require(Collections.disjoint(RESERVED, payload.keySet()));
+        Map<String, Object> fields = new TreeMap<>(Map.of("file", slot.file(), "slot", index, "code", code));
+        if (legacy == null) {
+            fields.put("capability", id);
+            fields.put("payload", new TreeMap<>(payload));
+        } else {
+            fields.putAll(legacy.flatten(code, payload));
         }
-        send("FACT", Map.of("code", "CONFIG_END", "slot", index, "file", slot.file(),
-                "count", projection.fields().size()), results);
+        send(type, fields, results);
+        if ("FACT".equals(type)) {
+            facts++;
+        } else {
+            problems++;
+        }
     }
 
     private record Slot(String file, String kind, ByteBuffer content) {}

@@ -1,5 +1,6 @@
 package io.foliumprism.worker.protocol;
 
+import io.foliumprism.worker.protocol.CapabilityRegistry.Capability;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -13,6 +14,8 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
@@ -220,6 +223,11 @@ class WorkerMainTest {
         assertTrue(output.contains("\"problems\":1"));
         assertTrue(output.contains("\"facts\":0"));
         assertFalse(output.contains("/2xhc3"));
+        List<String> linked = exchange(hello("[]") + BEGIN + frame + seal).lines().toList();
+        assertTrue(linked.get(1).contains("\"capability\":\"INPUT\""));
+        assertTrue(linked.get(1).contains("\"code\":\"INPUT_REJECTED\""));
+        assertTrue(linked.get(1).contains("\"payload\":{}"));
+        assertTrue(linked.getLast().contains(digest(linked.get(1) + "\n")));
     }
 
     @Test
@@ -256,17 +264,188 @@ class WorkerMainTest {
         assertFalse(output.contains("中文"));
     }
 
+    @Test
+    void prismLinkAcknowledgesExactlyTheRequestedVersions() throws IOException {
+        for (String pairs : List.of("[]", "[[\"JAVA\",1]]",
+                "[[\"CONFIG\",1],[\"JAVA\",1],[\"OPEN_FEIGN\",1],[\"SPRING_MVC\",1]]")) {
+            String ready = exchange(hello(pairs) + BEGIN + INPUT + SEAL).lines().findFirst().orElseThrow();
+            assertEquals("{\"capabilities\":" + pairs + ",\"channel\":\"" + CHANNEL + "\",\"java\":\""
+                    + Runtime.version() + "\",\"module\":\"" + MODULE + "\",\"protocol\":\"PrismLink\","
+                    + "\"seq\":1,\"task\":\"" + TASK + "\",\"type\":\"READY\",\"version\":1}", ready);
+        }
+    }
+
+    @Test
+    void invalidOrMixedHandshakesFailBeforeReadyWithoutFallback() {
+        String valid = hello("[[\"JAVA\",1]]");
+        for (String request : List.of(
+                valid.replace("PrismLink", "prismlink"), valid.replace("\"version\":1", "\"version\":2"),
+                valid.replace("\"version\":1", "\"worker_protocol\":1"),
+                valid.replace("\"version\":1", "\"version\":1,\"worker_protocol\":1"),
+                valid.replace("\"channel\"", "\"capability\":\"PROJECT_V1\",\"channel\""),
+                valid.replace("\"capabilities\"", "\"capability\""),
+                HELLO.replace("\"seq\":1", "\"protocol\":\"PrismLink\",\"seq\":1"),
+                hello("null"), hello("[\"JAVA\"]"), hello("[[\"JAVA\",1.0]]"), hello("[[\"JAVA\",2]]"),
+                hello("[[\"JAVA\",1],[\"JAVA\",1]]"), hello("[[\"JAVA\",1],[\"CONFIG\",1]]"),
+                hello("[[\"SPRING_MVC\",1]]"), hello("[[\"OPEN_FEIGN\",1]]"),
+                hello("[[\"FEIGN_V1\",1]]"), hello("[[\"INPUT\",1]]"))) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            assertThrows(IOException.class, () -> WorkerMain.exchange(
+                    new ByteArrayInputStream(request.getBytes(UTF_8)), output));
+            assertEquals(0, output.size());
+        }
+    }
+
+    @Test
+    void prismLinkStillRequiresACompleteUninterruptedSeal() throws IOException {
+        String hello = hello("[[\"JAVA\",1]]");
+        String cancel = BEGIN.replace("\"files\":1,\"language\":21,", "").replace("BEGIN", "CANCEL");
+        assertThrows(InterruptedIOException.class, () -> exchange(hello + cancel));
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        assertThrows(IOException.class, () -> WorkerMain.exchange(
+                new ByteArrayInputStream((hello + BEGIN + INPUT + SEAL + INPUT).getBytes(UTF_8)), output));
+        assertEquals(1, output.toString(UTF_8).lines().count());
+    }
+
+    @Test
+    void prismLinkDispatchesOnlyConfigurationAndVerifiesOtherSlots() throws Exception {
+        String pairs = "[[\"CONFIG\",1]]";
+        String enabled = linked(pairs, "PROPERTIES", "spring.application.name=orders\npassword=private");
+        assertTrue(enabled.contains("\"capability\":\"CONFIG\""));
+        assertTrue(enabled.contains("\"code\":\"CONFIG_FIELD\""));
+        assertTrue(enabled.contains("\"payload\":{\"end\":30,\"key\":\"spring.application.name\""));
+        assertTrue(enabled.contains("\"value\":\"orders\""));
+        assertTrue(enabled.contains("\"code\":\"CONFIG_END\""));
+        assertTrue(enabled.contains("\"facts\":2"));
+        assertFalse(enabled.contains("private"));
+        String refused = linked(pairs, "PROPERTIES", "spring.config.import=private");
+        assertTrue(refused.contains("\"code\":\"CONFIG_REJECTED\""));
+        assertTrue(refused.contains("\"problems\":1"));
+        assertFalse(refused.contains("private"));
+        String verified = linked(pairs, "JAVA", "class Order {}");
+        assertTrue(verified.contains("\"capability\":\"INPUT\""));
+        assertTrue(verified.contains("\"code\":\"INPUT_VERIFIED\""));
+        assertFalse(verified.contains("JAVA_END"));
+        assertTrue(linked("[]", "YAML", "spring: {}").contains("\"code\":\"INPUT_VERIFIED\""));
+    }
+
+    @Test
+    void prismLinkParsesJavaOnceWithIndependentlySelectedFrameworks() throws Exception {
+        String source = """
+                @org.springframework.cloud.openfeign.FeignClient(name = "private") interface Client {}
+                @org.springframework.stereotype.Controller class Products {
+                    @org.springframework.web.bind.annotation.PutMapping void save() { other(); }
+                    void other() {}
+                }
+                """;
+        String java = "[[\"JAVA\",1]]";
+        String language = linked(java, "JAVA", source);
+        assertTrue(language.contains("\"code\":\"JAVA_DECLARATION\""));
+        assertTrue(language.contains("\"code\":\"JAVA_CALL\""));
+        assertTrue(language.contains("\"counts\":{}"));
+        assertFalse(language.contains("MVC_ANNOTATION"));
+        assertTrue(linked(java, "YAML", "spring: {}").contains("INPUT_VERIFIED"));
+        String feign = linked("[[\"JAVA\",1],[\"OPEN_FEIGN\",1]]", "JAVA", source);
+        assertTrue(feign.contains("\"counts\":{\"OPEN_FEIGN\":1}"));
+        assertFalse(feign.contains("Controller"));
+        assertFalse(feign.contains("PutMapping"));
+        String mvc = linked("[[\"JAVA\",1],[\"SPRING_MVC\",1]]", "JAVA", source);
+        assertTrue(mvc.contains("\"counts\":{\"SPRING_MVC\":2}"));
+        assertTrue(mvc.contains("PutMapping"));
+        assertFalse(mvc.contains("FeignClient"));
+        String both = "[[\"JAVA\",1],[\"OPEN_FEIGN\",1],[\"SPRING_MVC\",1]]";
+        String all = linked(both, "JAVA", source);
+        assertTrue(all.contains("\"counts\":{\"OPEN_FEIGN\":1,\"SPRING_MVC\":2}"));
+        assertFalse(all.contains("\"annotations\""));
+        assertFalse(all.contains("private"));
+        assertEquals(1, all.lines().filter(line -> line.contains("JAVA_END")).count());
+        assertEquals(1, all.lines().filter(line -> line.contains("MVC_ANNOTATION")
+                && line.contains("\"capability\":\"OPEN_FEIGN\"")).count());
+        assertEquals(2, all.lines().filter(line -> line.contains("MVC_ANNOTATION")
+                && line.contains("\"capability\":\"SPRING_MVC\"")).count());
+        assertTrue(linked(both, "JAVA", "class User {}").contains("\"counts\":{\"OPEN_FEIGN\":0,\"SPRING_MVC\":0}"));
+    }
+
+    @Test
+    void registeredTestCapabilitySharesTheWireAndJavaInputWithoutChangingLanguageFacts() throws Exception {
+        Capability details = new Capability("DETAILS", 2, Map.of("JAVA", 1), Set.of("JAVA"), Set.of("SIZE"),
+                Set.of(), (kind, files, ids, check) -> (file, output) -> {
+                    assertTrue(files.get(file).isReadOnly());
+                    output.send("FACT", "DETAILS", "SIZE", Map.of("length", files.get(file).remaining()));
+                });
+        Capability java = CapabilityRegistry.BUILTIN.select(List.of(List.of("JAVA", 1))).get("JAVA");
+        String request = hello("[[\"DETAILS\",2],[\"JAVA\",1]]") + BEGIN + INPUT + SEAL;
+        assertThrows(IOException.class, () -> exchange(request));
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        WorkerMain.exchange(new ByteArrayInputStream(request.getBytes(UTF_8)), output,
+                new CapabilityRegistry(java, details));
+        List<String> lines = output.toString(UTF_8).lines().toList();
+        assertTrue(lines.getFirst().contains("[[\"DETAILS\",2],[\"JAVA\",1]]"));
+        assertTrue(lines.get(1).contains("JAVA_DECLARATION"));
+        assertTrue(lines.get(2).contains("\"counts\":{}"));
+        assertTrue(lines.get(3).contains("\"capability\":\"DETAILS\""));
+        assertTrue(lines.get(3).contains("\"payload\":{\"length\":13}"));
+        assertTrue(lines.getLast().contains("\"facts\":3"));
+        assertTrue(lines.getLast().contains(digest(String.join("\n", lines.subList(1, 4)) + "\n")));
+    }
+
+    @Test
+    void extractorCannotForgeOwnershipFrameTypeCodeOrEnvelope() {
+        for (Extractor.Prepared invalid : List.<Extractor.Prepared>of(
+                (file, out) -> out.send("FACT", "INPUT", "INPUT_VERIFIED", Map.of()),
+                (file, out) -> out.send("FACT", "DETAILS", "UNDECLARED", Map.of()),
+                (file, out) -> out.send("PROBLEM", "DETAILS", "SIZE", Map.of()),
+                (file, out) -> out.send("DONE", "DETAILS", "SIZE", Map.of()),
+                (file, out) -> out.send("FACT", "DETAILS", "SIZE", Map.of("seq", 100)),
+                (file, out) -> out.send("FACT", "DETAILS", "SIZE", Map.of("file", "another")))) {
+            Capability details = new Capability("DETAILS", 2, Map.of(), Set.of("JAVA"), Set.of("SIZE"),
+                    Set.of(), (kind, files, ids, check) -> invalid);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            String request = hello("[[\"DETAILS\",2]]") + BEGIN + INPUT + SEAL;
+            assertThrows(IOException.class, () -> WorkerMain.exchange(new ByteArrayInputStream(request.getBytes(UTF_8)),
+                    output, new CapabilityRegistry(details)));
+            assertEquals(1, output.toString(UTF_8).lines().count());
+        }
+    }
+
+    @Test
+    void problemAndFactShareOneOrderedDigestAcrossMixedSlots() throws Exception {
+        String pairs = "[[\"CONFIG\",1],[\"JAVA\",1]]";
+        String java = request(hello(pairs), "JAVA", "class Broken {").lines().toList().get(2);
+        String config = request(hello(pairs), "YAML", "").lines().toList().get(2)
+                .replace("\"seq\":3", "\"seq\":4").replace("\"slot\":1", "\"slot\":2").replace(FILE, "file_" + "3".repeat(64));
+        String input = java + "\n" + config + "\n";
+        String sequence = hello(pairs).replace("\"input_bytes\":13", "\"input_bytes\":14")
+                + BEGIN.replace("\"files\":1", "\"files\":2") + input
+                + SEAL.replace("\"seq\":4", "\"seq\":5").replace(digest(INPUT), digest(input));
+        List<String> lines = exchange(sequence).lines().toList();
+        assertEquals(6, lines.size());
+        assertTrue(lines.get(1).contains("\"capability\":\"JAVA\""));
+        assertTrue(lines.get(1).contains("\"code\":\"JAVA_REJECTED\""));
+        assertTrue(lines.get(1).contains("\"payload\":{\"reason\":\"SYNTAX_ERROR\"}"));
+        assertTrue(lines.get(2).contains("\"completed\":1"));
+        assertTrue(lines.get(3).contains("\"code\":\"CONFIG_END\""));
+        assertTrue(lines.get(4).contains("\"completed\":2"));
+        assertTrue(lines.getLast().contains("\"facts\":1"));
+        assertTrue(lines.getLast().contains("\"problems\":1"));
+        assertTrue(lines.getLast().contains(digest(lines.get(1) + "\n" + lines.get(3) + "\n")));
+    }
+
     private static String configuration(String text) throws Exception {
         return analyze("CONFIG_V1", "PROPERTIES", text);
     }
 
     private static String analyze(String capability, String kind, String text) throws Exception {
+        return exchange(request(HELLO.replace("VERIFY_INPUT", capability), kind, text));
+    }
+
+    private static String request(String handshake, String kind, String text) throws Exception {
         byte[] bytes = text.getBytes(UTF_8);
-        String hello = HELLO.replace("VERIFY_INPUT", capability).replace("13,", bytes.length + ",");
+        String hello = handshake.replace("13,", bytes.length + ",");
         String input = INPUT.replace("JAVA", kind).replace("13,", bytes.length + ",")
                 .replace("Y2xhc3MgVXNlciB7fQ==", Base64.getEncoder().encodeToString(bytes))
                 .replace(digest("class User {}"), digest(text));
-        return exchange(hello + BEGIN + input + SEAL.replace(digest(INPUT), digest(input)));
+        return hello + BEGIN + input + SEAL.replace(digest(INPUT), digest(input));
     }
 
     private static String digest(String value) throws NoSuchAlgorithmException {
@@ -277,5 +456,15 @@ class WorkerMainTest {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         WorkerMain.exchange(new ByteArrayInputStream(request.getBytes(UTF_8)), output);
         return output.toString(UTF_8);
+    }
+
+    private static String hello(String pairs) {
+        return HELLO.replace("\"capability\":\"VERIFY_INPUT\"", "\"capabilities\":" + pairs)
+                .replace("\"seq\":1", "\"protocol\":\"PrismLink\",\"seq\":1")
+                .replace("\"worker_protocol\"", "\"version\"");
+    }
+
+    private static String linked(String pairs, String kind, String text) throws Exception {
+        return exchange(request(hello(pairs), kind, text));
     }
 }
