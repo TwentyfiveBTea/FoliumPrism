@@ -2,12 +2,12 @@ package io.foliumprism.execution.protocol;
 
 import com.fasterxml.jackson.annotation.JsonValue;
 import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.protocol.enums.WorkerCapability;
 import io.foliumprism.identity.CanonicalJson;
 import io.foliumprism.workspace.input.FileFingerprint;
 import io.foliumprism.workspace.input.JavaFacts;
-import io.foliumprism.workspace.input.SourceText;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -17,6 +17,7 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -41,17 +42,14 @@ public final class WorkerProtocol {
     /**
      * 与公开交换格式独立，变更后须对发行物重新进行平台验收
      */
+    public static final int PRISM_LINK_VERSION = PrismLink.VERSION;
+
+    /**
+     * 仅用于旧版 worker_protocol 握手
+     */
     public static final int VERSION = 1;
     private static final Pattern FILE = Pattern.compile("file_[0-9a-f]{64}");
     private static final Pattern MODULE = Pattern.compile("module_[0-9a-f]{64}");
-    private static final Set<String> EXTENDED_ANNOTATIONS = Set.of(
-            "FeignClient", "PutMapping", "DeleteMapping", "PatchMapping");
-    private static final Set<String> KINDS = Set.of("JAVA", "YAML", "PROPERTIES");
-
-    // 字段、位置与集合项的保留开销，公开字符串另按 UTF-16 上界计费
-    private static final long FIELD_OVERHEAD_BYTES = 256;
-    private static final long JAVA_RECORD_OVERHEAD_BYTES = 512;
-    private static final long JAVA_RETAINED_BYTES_PER_FRAME_BYTE = 8;
 
     /**
      * 分块编码后正好不超过协议的单字符串上限，单位为原始字节
@@ -59,6 +57,7 @@ public final class WorkerProtocol {
     private static final int CHUNK = 128 * 1024 / 4 * 3;
 
     private final WorkerCapability capability;
+    private final AnalysisPlan plan;
     private final InputStream responses;
     private final OutputStream requests;
     private final Runnable check;
@@ -74,7 +73,7 @@ public final class WorkerProtocol {
     public record Slot(String fileId, String kind, ByteBuffer content) {
 
         public Slot {
-            if (!FILE.matcher(fileId).matches() || !KINDS.contains(kind)
+            if (!FILE.matcher(fileId).matches() || !AnalysisPlan.supportsInput(kind)
                     || content.remaining() > ("JAVA".equals(kind) ? JAVA_BYTES : CONFIG_BYTES).maximum()) {
                 throw new IllegalArgumentException("无效的工作进程输入");
             }
@@ -97,7 +96,18 @@ public final class WorkerProtocol {
     /**
      * 单次交接的完整输入，槽位编号从一开始并严格对应列表顺序
      */
-    public record Module(UUID task, String moduleId, List<Slot> slots, WorkerCapability capability) {
+    public record Module(UUID task, String moduleId, List<Slot> slots, WorkerCapability capability, AnalysisPlan plan) {
+
+        /**
+         * 新协议仅使用计划，旧能力标识只允许从兼容入口传入
+         */
+        public static Module prismLink(UUID task, String moduleId, List<Slot> slots, AnalysisPlan plan) {
+            return new Module(task, moduleId, slots, null, plan);
+        }
+
+        public Module(UUID task, String moduleId, List<Slot> slots, WorkerCapability capability) {
+            this(task, moduleId, slots, capability, capability.plan());
+        }
 
         /**
          * 请求配置、Java 和控制器映射证据。与原有配置及 Java 工程能力分别协商
@@ -122,12 +132,11 @@ public final class WorkerProtocol {
         }
 
         public boolean extractConfig() {
-            return capability != WorkerCapability.VERIFY_INPUT;
+            return plan.enabled().contains("CONFIG");
         }
 
         public boolean extractJava() {
-            return capability == WorkerCapability.FEIGN_V1 || capability == WorkerCapability.MVC_V1
-                    || capability == WorkerCapability.PROJECT_V1;
+            return plan.enabled().contains("JAVA");
         }
 
         public static Module project(UUID task, String moduleId, List<Slot> slots) {
@@ -144,7 +153,10 @@ public final class WorkerProtocol {
 
         public Module {
             Objects.requireNonNull(task);
-            Objects.requireNonNull(capability);
+            Objects.requireNonNull(plan);
+            if (capability != null && !capability.plan().versions().equals(plan.versions())) {
+                throw new IllegalArgumentException("旧协议能力与提取计划不一致");
+            }
             if (!MODULE.matcher(moduleId).matches()
                     || slots.isEmpty() || slots.size() > FILES.maximum()) {
                 throw new IllegalArgumentException("无效的工作进程模块");
@@ -179,6 +191,7 @@ public final class WorkerProtocol {
     private WorkerProtocol(Module module, InputStream fromWorker, OutputStream toWorker,
                            Runnable check, TaskBudget budget) {
         capability = module.capability();
+        plan = module.plan();
         this.responses = new BufferedInputStream(fromWorker);
         this.requests = toWorker;
         this.check = check;
@@ -250,12 +263,18 @@ public final class WorkerProtocol {
                     && budget.fits(INPUT_BYTES, total, length));
             total += length;
         }
-        send("HELLO", Map.of("worker_protocol", VERSION, "capability", capability.name(),
-                "input_bytes", total, "frame_bytes", budget.limit(FRAME_BYTES)), null);
-        Map<?, ?> ready = receive();
+        Map<String, Object> contract = capability == null ? PrismLink.handshake(plan)
+                : Map.of("worker_protocol", VERSION, "capability", capability.name());
+        Map<String, Object> hello = new TreeMap<>(contract);
+        hello.put("input_bytes", total);
+        hello.put("frame_bytes", budget.limit(FRAME_BYTES));
+        send("HELLO", hello, null);
+        Map<?, ?> ready = receive().fields();
         Object java = ready.get("java");
         require(java instanceof String version && compatibleRuntime(version));
-        expect(ready, "READY", Map.of("worker_protocol", VERSION, "capability", capability.name(), "java", java));
+        Map<String, Object> accepted = new TreeMap<>(contract);
+        accepted.put("java", java);
+        expect(ready, "READY", accepted);
         send("BEGIN", Map.of("language", 21, "files", slots.size()), null);
         MessageDigest digest = digest();
         int index = 0;
@@ -301,115 +320,41 @@ public final class WorkerProtocol {
      * 每个槽位都要封闭并确认进度。文件级解析缺口可随已封存的模块交付，输入核验失败则拒绝
      */
     private Delivery verify(List<Slot> slots, LongPredicate reserve) throws IOException {
-        long retained = 0;
+        FactDispatcher dispatcher = new FactDispatcher(identity.get("module"), plan, capability, budget, reserve);
         MessageDigest digest = digest();
-        Map<String, FileFingerprint> projections = new TreeMap<>();
-        Map<String, JavaFacts> files = new TreeMap<>();
         int problems = 0;
         int facts = 0;
-        int retainedRecords = 0;
         int index = 0;
-        int rejectedInputs = 0;
         for (Slot slot : slots) {
-            index++;
-            Map<?, ?> frame = receive();
-            boolean feign = capability == WorkerCapability.FEIGN_V1;
-            boolean mvc = feign || capability == WorkerCapability.MVC_V1;
-            boolean java = (mvc || capability == WorkerCapability.PROJECT_V1) && "JAVA".equals(slot.kind);
-            boolean config = capability != WorkerCapability.VERIFY_INPUT && !"JAVA".equals(slot.kind);
-            if ("PROBLEM".equals(frame.get("type"))) {
-                // 文件拒绝帧按槽位有界，全部纳入摘要与计数，展示截断由任务回执负责
-                problems++;
-                if (java) {
-                    expect(frame, "PROBLEM", Map.of("file", slot.fileId, "slot", index,
-                            "code", "JAVA_REJECTED", "reason", "SYNTAX_ERROR"));
-                    files.put(slot.fileId, new JavaFacts(List.of(), List.of(), List.of("SYNTAX_ERROR"), true));
-                } else if (config && frame.get("reason") instanceof String reason) {
-                    expect(frame, "PROBLEM", Map.of("file", slot.fileId, "slot", index,
-                            "code", "CONFIG_REJECTED", "reason", reason));
-                    projections.put(slot.fileId, ConfigReceipt.rejected(reason));
+            FactDispatcher.Receiver receiver = dispatcher.open(slot, ++index);
+            boolean complete;
+            do {
+                Response response = receive();
+                Map<?, ?> raw = response.fields();
+                boolean problem = "PROBLEM".equals(raw.get("type"));
+                Map<String, Object> fields = new TreeMap<>();
+                raw.forEach((key, value) -> fields.put(key.toString(), value));
+                fields.keySet().removeAll(identity.keySet());
+                fields.remove("seq");
+                fields.remove("type");
+                expect(raw, problem ? "PROBLEM" : "FACT", fields);
+                PrismLink.Fact fact = capability == null ? PrismLink.decode(plan, slot.kind(), fields)
+                        : new PrismLink.Fact(null, fields);
+                byte[] encoded = response.encoded();
+                complete = receiver.accept(fact, problem, encoded.length);
+                digest.update(encoded);
+                digest.update((byte) '\n');
+                if (problem) {
+                    problems++;
                 } else {
-                    expect(frame, "PROBLEM", Map.of("file", slot.fileId, "slot", index, "code", "INPUT_REJECTED"));
-                    withinBudget(++rejectedInputs <= budget.limit(DIAGNOSTICS));
-                }
-            } else if (java) {
-                JavaReceipt receipt = new JavaReceipt(identity.get("module"), slot);
-                while ("JAVA_DECLARATION".equals(frame.get("code")) || "JAVA_CALL".equals(frame.get("code"))
-                        || mvc && "MVC_ANNOTATION".equals(frame.get("code"))) {
-                    withinBudget(++retainedRecords <= budget.limit(RECORDS));
-                    if (frame.get("targets") instanceof List<?> targets) {
-                        withinBudget(targets.size() <= budget.limit(OPTIONS));
-                    }
-                    // 嵌套列表、坐标、目标引用与解码字符串按规范帧长度保守计费
-                    long bytes = JAVA_RECORD_OVERHEAD_BYTES
-                            + JAVA_RETAINED_BYTES_PER_FRAME_BYTE * CanonicalJson.bytes(frame).length;
-                    if ("MVC_ANNOTATION".equals(frame.get("code"))) {
-                        if (!feign && frame.get("annotation") instanceof String name
-                                && EXTENDED_ANNOTATIONS.contains(name)) {
-                            throw new IOException();
-                        }
-                        bytes += MvcReceipt.retainedBytes(frame);
-                    }
-                    withinBudget(budget.fits(MEMORY_BYTES, retained, bytes) && reserve.test(bytes));
-                    retained += bytes;
-                    Map<String, Object> payload = new TreeMap<>();
-                    frame.forEach((key, value) -> payload.put(key.toString(), value));
-                    payload.keySet().removeAll(identity.keySet());
-                    payload.remove("seq");
-                    payload.remove("type");
-                    expect(frame, "FACT", payload);
-                    receipt.accept(payload, index);
-                    update(digest, frame);
                     facts++;
-                    frame = receive();
                 }
-                JavaFacts parsed = receipt.finish(frame.get("diagnostics"));
-                Map<String, Object> end = new TreeMap<>(Map.of("file", slot.fileId, "slot", index, "code", "JAVA_END",
-                        "declarations", parsed.declarations().size(), "calls", parsed.calls().size(),
-                        "diagnostics", parsed.diagnostics()));
-                if (mvc) {
-                    end.put("annotations", parsed.annotations().size());
-                }
-                expect(frame, "FACT", end);
-                files.put(slot.fileId, parsed);
-                facts++;
-            } else if (config) {
-                ConfigReceipt receipt = new ConfigReceipt(slot);
-                while ("CONFIG_FIELD".equals(frame.get("code"))) {
-                    withinBudget(++retainedRecords <= budget.limit(RECORDS));
-                    long bytes = FIELD_OVERHEAD_BYTES;
-                    if (frame.get("value") instanceof String value) {
-                        bytes += (long) Character.BYTES * value.length();
-                    }
-                    withinBudget(budget.fits(MEMORY_BYTES, retained, bytes) && reserve.test(bytes));
-                    retained += bytes;
-                    facts++;
-                    expect(frame, "FACT", receipt.accept(frame, index));
-                    update(digest, frame);
-                    frame = receive();
-                }
-                expect(frame, "FACT", Map.of("file", slot.fileId, "slot", index, "code", "CONFIG_END",
-                        "count", receipt.count()));
-                projections.put(slot.fileId, receipt.finish());
-                facts++;
-            } else {
-                int end = "JAVA".equals(slot.kind) ? SourceText.decode(slot.content()).length() : 0;
-                expect(frame, "FACT", Map.of("file", slot.fileId, "slot", index,
-                        "code", "INPUT_VERIFIED", "start", 0, "end", end));
-                facts++;
-            }
-            update(digest, frame);
-            expect(receive(), "PROGRESS", Map.of("completed", index));
+            } while (!complete);
+            expect(receive().fields(), "PROGRESS", Map.of("completed", index));
         }
-        expect(receive(), "DONE", Map.of("facts", facts, "problems", problems, "sha256", finish(digest)));
-        require(responses.read() == -1 && rejectedInputs == 0);
-        JavaReceipt.link(files, check);
-        return new Delivery(0, projections, files);
-    }
-
-    private static void update(MessageDigest digest, Map<?, ?> frame) {
-        digest.update(CanonicalJson.bytes(frame));
-        digest.update((byte) '\n');
+        expect(receive().fields(), "DONE", Map.of("facts", facts, "problems", problems, "sha256", finish(digest)));
+        require(responses.read() == -1);
+        return dispatcher.finish(check);
     }
 
     private Map<String, Object> frame(String type, int seq, Map<String, ?> fields) {
@@ -454,7 +399,12 @@ public final class WorkerProtocol {
         require(frame(type, ++received, fields).equals(response));
     }
 
-    private Map<?, ?> receive() throws IOException {
+    private record Response(Map<?, ?> fields, byte[] encoded) {}
+
+    /**
+     * PrismLink 从首帧开始核对规范字节，摘要和计费复用同一份编码。旧协议仍按规范化结果计量
+     */
+    private Response receive() throws IOException {
         check.run();
         ByteArrayOutputStream line = new ByteArrayOutputStream();
         long limit = budget.limit(FRAME_BYTES);
@@ -468,8 +418,11 @@ public final class WorkerProtocol {
             line.write(next);
         }
         try {
-            if (CanonicalJson.parse(line.toByteArray()) instanceof Map<?, ?> value) {
-                return value;
+            byte[] wire = line.toByteArray();
+            if (CanonicalJson.parse(wire) instanceof Map<?, ?> value) {
+                byte[] encoded = CanonicalJson.bytes(value);
+                require(capability != null || Arrays.equals(wire, encoded));
+                return new Response(value, encoded);
             }
         } catch (IllegalArgumentException failure) {
             throw new IOException("响应格式错误");
@@ -489,7 +442,7 @@ public final class WorkerProtocol {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private static void withinBudget(boolean valid) throws WorkerException {
+    static void withinBudget(boolean valid) throws WorkerException {
         if (!valid) {
             throw new WorkerException(RESOURCE_LIMIT);
         }

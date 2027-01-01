@@ -1,6 +1,9 @@
 package io.foliumprism.execution.protocol;
 
+import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.execution.capability.AnalysisPlan;
+import io.foliumprism.execution.capability.CapabilityFixture;
+import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
 import io.foliumprism.execution.protocol.enums.WorkerCapability;
 import org.junit.jupiter.api.Test;
 
@@ -10,11 +13,42 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
 class PrismLinkTest {
 
     private final AnalysisPlan plan = AnalysisPlan.request(Set.of("OPEN_FEIGN"));
+
+    @Test
+    void registeredExtensionMustFinishAfterItsLanguageAndPassItsOwnValidator() throws IOException {
+        AnalysisPlan extended = CapabilityFixture.details();
+        assertThrows(IllegalArgumentException.class, () -> AnalysisPlan.request(Set.of("DETAILS")));
+        assertEquals(List.of(List.of("DETAILS", 2), List.of("JAVA", 1)), extended.versions());
+        Slot slot = new Slot("file_" + "2".repeat(64), "JAVA", UTF_8.encode(" "));
+        String module = "module_" + "1".repeat(64);
+        FactDispatcher dispatcher = new FactDispatcher(module, extended, null, TaskBudget.defaults(), bytes -> true,
+                Map.of("DETAILS", (input, index) -> (fact, problem, bytes) -> {
+                    JavaReceipt.require(!problem && fact.fields().equals(Map.of("slot", index, "file", input.fileId(),
+                            "code", "SIZE", "length", input.content().remaining())));
+                    return true;
+                }));
+        Map<String, Object> size = Map.of("capability", "DETAILS", "slot", 1, "file", slot.fileId(),
+                "code", "SIZE", "payload", Map.of("length", 1));
+        PrismLink.Fact detail = PrismLink.decode(extended, "JAVA", size);
+        assertThrows(IOException.class, () -> PrismLink.decode(AnalysisPlan.forTask(true), "JAVA", size));
+        assertThrows(IOException.class, () -> dispatcher.open(slot, 1).accept(detail, false, 100));
+        FactDispatcher.Receiver receiver = dispatcher.open(slot, 1);
+        PrismLink.Fact end = PrismLink.decode(extended, "JAVA", Map.of("capability", "JAVA", "slot", 1,
+                "file", slot.fileId(), "code", "JAVA_END", "payload", Map.of("declarations", 0, "calls", 0,
+                        "diagnostics", List.of(), "counts", Map.of())));
+        assertFalse(receiver.accept(end, false, 100));
+        Map<String, Object> invalid = new TreeMap<>(size);
+        invalid.put("payload", Map.of("length", 2));
+        assertThrows(IOException.class, () -> receiver.accept(PrismLink.decode(extended, "JAVA", invalid), false, 100));
+        assertTrue(receiver.accept(detail, false, 100));
+        assertEquals(Set.of(slot.fileId()), dispatcher.finish(() -> {}).javaFacts().keySet());
+    }
 
     @Test
     void legacyAdaptersKeepExactlyFiveFrozenScopes() {
