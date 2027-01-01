@@ -35,11 +35,12 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
  * 每个受限进程只接收一个模块。封口后只按槽位访问内存副本，不接收任何宿主路径
- * 按握手能力选择输入核验、配置提取、模块内 Java 与配置联合提取及可选的 MVC 证据
+ * 按握手能力选择输入核验、配置提取、模块内 Java 与配置联合提取及可选的 MVC 和 Feign 证据
  */
 public final class WorkerMain {
 
     private static final String MVC = "MVC_V1";
+    private static final String FEIGN = "FEIGN_V1";
     private static final int MEMORY_EXIT = 3;
     private static final int MAX_FRAME_BYTES = 1024 * 1024;
     private static final int MAX_INPUT_BYTES = 128 * 1024 * 1024;
@@ -84,7 +85,7 @@ public final class WorkerMain {
         require(frameLimit <= MAX_FRAME_BYTES && byteLimit <= MAX_INPUT_BYTES && JSON.writeValueAsBytes(hello).length < frameLimit);
         validate(hello, "HELLO", 4);
         capability = text(hello, "capability");
-        require(Set.of("VERIFY_INPUT", "CONFIG_V1", "PROJECT_V1", MVC).contains(capability)
+        require(Set.of("VERIFY_INPUT", "CONFIG_V1", "PROJECT_V1", MVC, FEIGN).contains(capability)
                 && number(hello, "worker_protocol") == 1);
     }
 
@@ -185,7 +186,7 @@ public final class WorkerMain {
      * 封口后才能在同一类型环境解析模块内全部 Java 文件。响应仍严格按输入槽位顺序输出
      */
     private void acknowledge(List<Slot> slots) throws IOException {
-        boolean project = "PROJECT_V1".equals(capability) || MVC.equals(capability);
+        boolean project = "PROJECT_V1".equals(capability) || MVC.equals(capability) || FEIGN.equals(capability);
         Map<String, JavaProjection> language = project ? analyze(slots) : Map.of();
         MessageDigest results = digest();
         int completed = 0;
@@ -241,8 +242,11 @@ public final class WorkerMain {
                 sources.put(slot.file(), slot.content().asReadOnlyBuffer());
             }
         }
-        Map<String, JavaProjection> result = MVC.equals(capability)
-                ? JavaProjection.readMvc(sources, WorkerMain::check) : JavaProjection.read(sources, WorkerMain::check);
+        Map<String, JavaProjection> result = switch (capability) {
+            case FEIGN -> JavaProjection.readFeign(sources, WorkerMain::check);
+            case MVC -> JavaProjection.readMvc(sources, WorkerMain::check);
+            default -> JavaProjection.read(sources, WorkerMain::check);
+        };
         require(result.keySet().equals(sources.keySet()));
         return result;
     }
@@ -274,7 +278,7 @@ public final class WorkerMain {
         Map<String, Object> end = new TreeMap<>(Map.of("file", slot.file(), "slot", index, "code", "JAVA_END",
                 "declarations", projection.declarations().size(), "calls", projection.calls().size(),
                 "diagnostics", projection.diagnostics()));
-        if (MVC.equals(capability)) {
+        if (MVC.equals(capability) || FEIGN.equals(capability)) {
             for (JavaProjection.MvcAnnotation item : projection.annotations()) {
                 annotation(slot, index, item, digest);
             }

@@ -92,6 +92,45 @@ class WorkerMainTest {
     }
 
     @Test
+    void feignNegotiatesClientAnnotationsAlongsideMvcAndConfiguration() throws Exception {
+        String text = """
+                import org.springframework.cloud.openfeign.FeignClient;
+                @FeignClient interface Client {}
+                @org.springframework.stereotype.Controller class Products {}
+                """;
+        List<String> lines = analyze("FEIGN_V1", "JAVA", text).lines().toList();
+        assertTrue(lines.getFirst().contains("FEIGN_V1"));
+        assertTrue(lines.get(3).contains("\"annotation\":\"FeignClient\",\"attributes\":[]"));
+        assertTrue(lines.get(3).contains("\"code\":\"MVC_ANNOTATION\",\"declaration\":0"));
+        assertTrue(lines.get(3).contains("\"source\":[0," + text.indexOf('\n') + "]"));
+        assertTrue(lines.get(4).contains("\"annotation\":\"Controller\""));
+        assertTrue(lines.get(5).contains("\"annotations\":2"));
+        assertTrue(lines.get(5).contains("JAVA_END"));
+        assertTrue(lines.getLast().contains(digest(String.join("\n", lines.subList(1, 6)) + "\n")));
+        assertTrue(analyze("FEIGN_V1", "PROPERTIES", "spring.application.name=orders").contains("CONFIG_FIELD"));
+        String legacy = analyze("MVC_V1", "JAVA", text);
+        assertFalse(legacy.contains("FeignClient"));
+        assertTrue(legacy.contains("\"annotations\":1"));
+    }
+
+    @Test
+    void feignAttributeFramesContainOnlyKeysFormsAndCoordinates() throws Exception {
+        String text = """
+                @org.springframework.cloud.openfeign.FeignClient(name = "privateCatalog", path = "/privatePath",
+                    contextId = "privateClient", url = "https://private.example.invalid", value = Missing.privateValue)
+                interface Client {}
+                """;
+        String output = analyze("FEIGN_V1", "JAVA", text);
+        assertFalse(output.contains("private"));
+        String frame = output.lines().filter(line -> line.contains("MVC_ANNOTATION")).findFirst().orElseThrow();
+        for (String key : List.of("name", "path", "contextId", "url", "value")) {
+            assertTrue(frame.contains("[\"" + key + "\","));
+        }
+        int start = text.indexOf("Missing.");
+        assertTrue(frame.contains("[\"value\"," + start + "," + text.indexOf(')') + ",\"UNKNOWN\",[]]"));
+    }
+
+    @Test
     void distinguishesMemoryExhaustionFromInvalidFramesWithoutDisclosingInput() {
         InputStream exhausted = new InputStream() {
 
