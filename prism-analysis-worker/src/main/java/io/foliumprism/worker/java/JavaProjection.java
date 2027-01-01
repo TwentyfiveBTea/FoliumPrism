@@ -3,6 +3,7 @@ package io.foliumprism.worker.java;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 单份 Java 源文件的语言事实，位置按原文 UTF-16 码元计数，区间左闭右开
@@ -26,21 +27,30 @@ public record JavaProjection(List<Declaration> declarations, List<Call> calls,
      * 同一模块的槽位在独立类型环境中解析，只读内存输入，取消信号原样传播
      */
     public static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check) {
-        return JavaModule.read(files, check, JavaModule.Annotations.NONE);
+        return read(files, check, Set.of("JAVA"));
     }
 
     /**
-     * 在同一次模块解析中增加 MVC 直接注解证据，名称仅根据源码判定
+     * 按已协商的能力共享一次模块解析。必须包含 JAVA，可独立选择 MVC 与 OpenFeign，
+     * 同批次的 CONFIG 由配置入口处理。未知能力或遗漏语言依赖时拒绝整个请求
+     */
+    public static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check,
+                                                   Set<String> capabilities) {
+        return JavaModule.read(files, check, JavaExtractor.select(capabilities));
+    }
+
+    /**
+     * 兼容 MVC_V1，仅交付原有直接注解集合，快捷映射限于 GET 与 POST
      */
     public static Map<String, JavaProjection> readMvc(Map<String, ByteBuffer> files, Runnable check) {
-        return JavaModule.read(files, check, JavaModule.Annotations.MVC);
+        return JavaModule.read(files, check, List.of(new MvcAnnotations(true)));
     }
 
     /**
      * 在同一次模块解析中保留 MVC 证据并提取 OpenFeign 接口的直接注解坐标
      */
     public static Map<String, JavaProjection> readFeign(Map<String, ByteBuffer> files, Runnable check) {
-        return JavaModule.read(files, check, JavaModule.Annotations.FEIGN);
+        return read(files, check, Set.of("JAVA", "SPRING_MVC", "OPEN_FEIGN"));
     }
 
     /**
@@ -50,9 +60,19 @@ public record JavaProjection(List<Declaration> declarations, List<Call> calls,
 
     /**
      * 注解对应的零基声明序号、注解整体位置与显式导入，使用全限定名时导入为空
+     * 能力归属由声明的提取器给出，同名方法映射可分别属于 SPRING_MVC 或 OPEN_FEIGN
      */
     public record MvcAnnotation(int declaration, String annotation, int start, int end, Range source,
-                                List<Attribute> attributes) {
+                                List<Attribute> attributes, String capability) {
+
+        /**
+         * 兼容旧构造方式。无所属声明信息时，只有 FeignClient 本身可直接判定为客户端注解
+         */
+        public MvcAnnotation(int declaration, String annotation, int start, int end, Range source,
+                             List<Attribute> attributes) {
+            this(declaration, annotation, start, end, source, attributes,
+                    annotation.equals("FeignClient") ? "OPEN_FEIGN" : "SPRING_MVC");
+        }
 
         public MvcAnnotation {
             attributes = List.copyOf(attributes);

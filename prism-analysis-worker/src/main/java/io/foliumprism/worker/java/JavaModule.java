@@ -35,34 +35,30 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  */
 final class JavaModule {
 
-    enum Annotations {
+    /**
+     * 记录实际完成的解析、绑定及类型环境释放，用于核实不同提取组合的工作量
+     */
+    interface Observer {
 
-        /**
-         * 仅解析 Java 语言事实
-         */
-        NONE,
-        /**
-         * 附加 MVC 注解
-         */
-        MVC,
-        /**
-         * 同时提取 MVC 和 Feign 注解
-         */
-        FEIGN
+        default void parsed(String file) {}
+
+        default void bound(String file) {}
+
+        default void closed() {}
     }
 
     private final Compiler compiler;
     private final Runnable check;
-    private final Annotations annotations;
+    private final Observer observer;
     private final Map<String, CompilationUnitDeclaration> units = new LinkedHashMap<>();
 
-    private JavaModule(FileSystem platform, Runnable check, Annotations annotations) {
+    private JavaModule(FileSystem platform, Runnable check, boolean keepLiterals, Observer observer) {
         this.check = check;
-        this.annotations = annotations;
+        this.observer = observer;
         CompilerOptions options = new CompilerOptions();
         options.complianceLevel = options.sourceLevel = options.targetJDK = ClassFileConstants.JDK21;
         options.enablePreviewFeatures = false;
-        if (annotations != Annotations.NONE) {
+        if (keepLiterals) {
             // 保留相邻字符串字面量各自的原文位置，避免解析期折叠为单个区间
             options.parseLiteralExpressionsAsConstants = false;
         }
@@ -75,7 +71,13 @@ final class JavaModule {
         compiler.useSingleThread = true;
     }
 
-    static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check, Annotations annotations) {
+    static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check,
+                                            List<JavaExtractor> extractors) {
+        return read(files, check, extractors, new Observer() {});
+    }
+
+    static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check,
+                                            List<JavaExtractor> extractors, Observer observer) {
         if (files.isEmpty()) {
             return Map.of();
         }
@@ -83,21 +85,23 @@ final class JavaModule {
         String jrt = Path.of(System.getProperty("java.home"), "lib", "jrt-fs.jar").toString();
         FileSystem platform = new FileSystem(new String[]{jrt}, new String[0], UTF_8.name());
         try {
-            return new JavaModule(platform, check, annotations).resolve(files);
+            return new JavaModule(platform, check, !extractors.isEmpty(), observer).resolve(files, extractors);
         } finally {
             platform.cleanup();
+            observer.closed();
         }
     }
 
     /**
      * 所有源声明须先进入同一个查找表，避免按文件处理时依赖输入顺序
      */
-    private Map<String, JavaProjection> resolve(Map<String, ByteBuffer> files) {
+    private Map<String, JavaProjection> resolve(Map<String, ByteBuffer> files, List<JavaExtractor> extractors) {
         Map<String, JavaProjection> result = new LinkedHashMap<>();
         // 重复类型的恢复结果取决于登记顺序，固定按逻辑文件标识登记
         new TreeMap<>(files).forEach((file, bytes) -> {
             check.run();
             CompilationUnitDeclaration unit = parse(bytes, files.size());
+            observer.parsed(file);
             if (unit.compilationResult.hasErrors()) {
                 // 语法恢复可能把解析器留在跳过方法体的模式。只重建解析器，保留已登记的同模块类型
                 compiler.initializeParser();
@@ -124,6 +128,7 @@ final class JavaModule {
             }
             unit.resolve();
             unit.finalizeProblems();
+            observer.bound(file);
             declarations.put(file, JavaDeclarations.read(unit, counts));
         });
         Map<MethodBinding, JavaDeclarations.Matches> targets = new IdentityHashMap<>();
@@ -135,7 +140,18 @@ final class JavaModule {
         });
         declarations.forEach((file, source) -> {
             check.run();
-            result.put(file, source.project(targets, check, units.get(file), annotations));
+            JavaProjection language = source.project(targets, check);
+            if (extractors.isEmpty()) {
+                result.put(file, language);
+                return;
+            }
+            JavaSource context = new JavaSource(file, units.get(file), language, check);
+            JavaExtractor.Result output = new JavaExtractor.Result();
+            for (JavaExtractor extractor : extractors) {
+                check.run();
+                extractor.extract(context, output);
+            }
+            result.put(file, output.finish(language));
         });
         return Map.copyOf(result);
     }
