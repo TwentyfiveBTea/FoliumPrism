@@ -24,24 +24,35 @@ compiler = ["xcrun", "clang", "-arch", "arm64", "-Wall", "-Wextra", "-Werror"]
 
 
 def package_runtime(contents):
-    # 仅使用本轮 verify 分装的协议与配置解析依赖，禁止把宿主或用户类路径带给 Worker
+    # 只接收本轮 Worker 分装中的固定依赖，禁止从宿主或目标工程补充类路径
     target = contents / "Resources/worker/lib"
     target.mkdir(parents=True)
-    for name in ("prism-analysis-worker", "jackson-annotations", "jackson-core", "jackson-databind", "snakeyaml-engine"):
+    markers = {
+        "prism-analysis-worker": "io/foliumprism/worker/protocol/WorkerMain.class",
+        "jackson-annotations": "com/fasterxml/jackson/annotation/JsonProperty.class",
+        "jackson-core": "tools/jackson/core/json/JsonFactory.class",
+        "jackson-databind": "tools/jackson/databind/json/JsonMapper.class",
+        "snakeyaml-engine": "org/snakeyaml/engine/v2/api/lowlevel/Parse.class",
+        "ecj": "org/eclipse/jdt/internal/compiler/Compiler.class",
+    }
+    for name, entry in markers.items():
         jar, = libraries.glob(name + "-*.jar")
         if jar.is_symlink() or not jar.is_file():
             raise RuntimeError("分装文件异常")
-        shutil.copyfile(jar, target / ("worker.jar" if name == "prism-analysis-worker" else name + ".jar"))
-    with zipfile.ZipFile(target / "worker.jar") as worker:
-        worker.getinfo("io/foliumprism/worker/protocol/WorkerMain.class")
-    with zipfile.ZipFile(target / "snakeyaml-engine.jar") as yaml:
-        yaml.getinfo("org/snakeyaml/engine/v2/api/lowlevel/Parse.class")
+        copy = shutil.copyfile(jar, target / ("worker.jar" if name == "prism-analysis-worker" else name + ".jar"))
+        with zipfile.ZipFile(copy) as archive:
+            archive.getinfo(entry)
+            if archive.testzip() is not None:
+                raise RuntimeError("分装文件损坏")
     jdk = Path(subprocess.check_output(["/usr/libexec/java_home", "-v", "21"], text=True).strip())
     runtime = contents / "Runtime/Contents/Home"
     runtime.parent.mkdir(parents=True)
     subprocess.run([jdk / "bin/jlink", "--add-modules", "java.se,jdk.unsupported,jdk.charsets,jdk.crypto.ec",
                     "--no-header-files", "--no-man-pages", "--strip-debug", "--strip-native-commands",
                     "--output", runtime], check=True)
+    # ECJ 从受信运行时读取平台类型，不允许缺失时退回宿主 JDK
+    with zipfile.ZipFile(runtime / "lib/jrt-fs.jar") as jrt:
+        jrt.getinfo("META-INF/services/java.nio.file.spi.FileSystemProvider")
     return [source / "worker.c", "-I", jdk / "include", "-I", jdk / "include/darwin",
             "-L", jdk / "lib/server", "-ljvm", "-Wl,-rpath,@executable_path/../Runtime/Contents/Home/lib/server"]
 
@@ -118,6 +129,8 @@ def report_supervisor(trial):
     trial.check_returncode()
     if trial.stdout.splitlines().count("受限配置样例复核通过") != 1:
         raise RuntimeError("缺少受限配置复核结果")
+    if trial.stdout.splitlines().count("受限 Java 样例复核通过") != 1:
+        raise RuntimeError("缺少受限 Java 复核结果")
     print(trial.stdout, end="", flush=True)
 
 

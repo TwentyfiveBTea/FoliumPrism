@@ -24,12 +24,19 @@ import io.foliumprism.model.enums.RecordType;
 import io.foliumprism.model.evidence.SourceEvidence;
 import io.foliumprism.model.evidence.enums.EvidenceOrigin;
 import io.foliumprism.model.graph.SemanticGraph;
+import io.foliumprism.model.relation.Relation;
+import io.foliumprism.model.symbol.Occurrence;
+import io.foliumprism.model.symbol.Symbol;
+import io.foliumprism.model.symbol.enums.Binding;
+import io.foliumprism.model.symbol.enums.SymbolKind;
+import io.foliumprism.resolution.enums.State;
 import io.foliumprism.workspace.access.DiscoveryPlan;
 import io.foliumprism.workspace.access.OutputPlan;
 import io.foliumprism.workspace.access.WorkspaceRegistry;
 import io.foliumprism.workspace.configuration.WorkspaceRequest;
 import io.foliumprism.workspace.enums.ProjectionState;
 import io.foliumprism.workspace.input.InputManifest;
+import io.foliumprism.workspace.input.SourceText.Range;
 import io.foliumprism.workspace.policy.DiscoveryPolicy;
 import io.foliumprism.workspace.project.ProjectIndex;
 
@@ -37,12 +44,16 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import static io.foliumprism.model.enums.RelationKind.CONTAINS;
+import static io.foliumprism.model.enums.RelationKind.JAVA_CALL;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
@@ -95,7 +106,7 @@ public final class WorkerTrial {
             new WorkerTrial().reject(host, Path.of(args[2]), args[3], TaskCode.RESOURCE_LIMIT);
             // 压力停止后在同一宿主重新获取独占许可，仍只派发固定的虚构输入
             verifyProject(host, Files.createTempDirectory("fixture-").toRealPath());
-            verifyConfigurations(host);
+            verifyCorpus(host);
         }
         if (!host.isTerminated()) {
             throw new AssertionError("正式进程资源仍被占用");
@@ -104,9 +115,9 @@ public final class WorkerTrial {
     }
 
     /**
-     * 对照公开样例的输入身份和证据。由受限进程提取字段，不给宿主预置配置投影
+     * 对照公开样例的输入身份和证据。由受限进程提取配置与语言事实，宿主不预置投影
      */
-    private static void verifyConfigurations(ExecutionResources host) throws Exception {
+    private static void verifyCorpus(ExecutionResources host) throws Exception {
         try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource(), host)) {
             ProjectIndex baseline = analyze(tasks, "F01");
             ProjectIndex automatic = analyze(tasks, "F01-auto");
@@ -154,8 +165,83 @@ public final class WorkerTrial {
                     throw new AssertionError(scenario + " 文件配置状态不符");
                 }
             }
+            System.out.println("受限配置样例复核通过");
+            verifyJava(tasks, baseline.graph());
         }
-        System.out.println("受限配置样例复核通过");
+        System.out.println("受限 Java 样例复核通过");
+    }
+
+    /**
+     * 复用 F01 的真实受限结果，按固定语料核对调用删除、位置移动、跨仓隔离和语法缺口
+     */
+    private static void verifyJava(TaskCoordinator tasks, SemanticGraph baseline) throws Exception {
+        String find = baseline.records(RecordType.SYMBOL).stream().filter(record -> {
+            Symbol symbol = (Symbol) record.fact();
+            return symbol.kind() == SymbolKind.METHOD && symbol.binding() == Binding.VERIFIED
+                    && symbol.owner().equals("sample.order.ProductClient") && symbol.name().equals("find")
+                    && symbol.signature().equals(List.of("long"));
+        }).findFirst().orElseThrow().id();
+        if (!javaRange(baseline, find, "ProductClient").equals(new Range(311, 352, 8, 8))
+                || !baseline.diagnosticCounts().containsKey(TaskCode.MISSING_DEPENDENCY)) {
+            throw new AssertionError("客户端声明位置或缺失框架依赖诊断不符");
+        }
+        Range first = new Range(120, 135, 5, 5);
+        verifyCalls(baseline, find, List.of(first, new Range(137, 152, 5, 5)));
+        verifyCalls(analyze(tasks, "F13-one").graph(), find, List.of(first));
+        verifyCalls(analyze(tasks, "F13-none").graph(), find, List.of());
+        SemanticGraph shifted = analyze(tasks, "F14").graph();
+        verifyCalls(shifted, find, List.of(new Range(122, 137, 6, 6), new Range(139, 154, 6, 6)));
+        for (Relation edge : baseline.incoming(find, JAVA_CALL)) {
+            String site = edge.fromId();
+            SemanticRecord original = baseline.evidenceFor(site).getFirst();
+            SemanticRecord moved = shifted.evidenceFor(site).getFirst();
+            int oldStart = ((SourceEvidence) original.fact()).range().startUtf16();
+            if (((SourceEvidence) moved.fact()).range().startUtf16() != oldStart + 2
+                    || original.revision().locationHash().equals(moved.revision().locationHash())) {
+                throw new AssertionError("插入空行后调用身份或证据位置修订不符");
+            }
+        }
+        SemanticGraph missing = analyze(tasks, "F11-missing").graph();
+        if (missing.get(find) == null || missing.records(RecordType.OCCURRENCE).stream()
+                .noneMatch(row -> ((Occurrence) row.fact()).reference().name().equals("find")
+                        && !missing.decisions(row.id(), JAVA_CALL).isEmpty())
+                || missing.records(RecordType.RELATION).stream().map(row -> (Relation) row.fact())
+                .anyMatch(edge -> edge.kind() == JAVA_CALL && edge.state() == State.RESOLVED)) {
+            throw new AssertionError("未解实参丢失或错误借用另一仓的同名声明");
+        }
+        SemanticGraph broken = analyze(tasks, "S04").graph();
+        if (broken.get(find) == null || !broken.diagnosticCounts().containsKey(TaskCode.SYNTAX_ERROR)
+                || !broken.incoming(find, JAVA_CALL).isEmpty()) {
+            throw new AssertionError("损坏源码缺口或独立声明保留不符");
+        }
+    }
+
+    private static void verifyCalls(SemanticGraph graph, String find, List<Range> expected) {
+        List<Range> ranges = new ArrayList<>();
+        for (Relation edge : graph.incoming(find, JAVA_CALL)) {
+            String site = edge.fromId();
+            List<Relation> owners = graph.incoming(site, CONTAINS);
+            if (edge.state() != State.RESOLVED || owners.size() != 1
+                    || !((Symbol) graph.get(owners.getFirst().fromId()).fact()).name().equals("load")) {
+                throw new AssertionError("调用方归属或确认状态不符");
+            }
+            ranges.add(javaRange(graph, site, "OrderLookup"));
+        }
+        ranges.sort(Comparator.comparingInt(Range::startUtf16));
+        if (graph.get(find) == null || graph.count(RecordType.OCCURRENCE) != expected.size()
+                || !ranges.equals(expected)) {
+            throw new AssertionError("调用删除或位置变更后反查结果不符");
+        }
+    }
+
+    private static Range javaRange(SemanticGraph graph, String owner, String type) {
+        SourceEvidence source = (SourceEvidence) graph.evidenceFor(owner).getFirst().fact();
+        SourceFile file = (SourceFile) graph.get(source.fileId()).fact();
+        if (source.origin() != EvidenceOrigin.SOURCE
+                || !file.path().equals("src/main/java/sample/order/" + type + ".java")) {
+            throw new AssertionError("Java 证据来源不符");
+        }
+        return source.range();
     }
 
     private static void verifyEvidence(ProjectIndex index, String filename, int start, int end) {
@@ -175,7 +261,7 @@ public final class WorkerTrial {
      * 只在虚构根内核实不存在 Git 元数据，以便对照固定的 DIRECTORY 输入身份
      */
     private static ProjectIndex analyze(TaskCoordinator tasks, String scenario) throws Exception {
-        Path base = Files.createTempDirectory("config-").toRealPath();
+        Path base = Files.createTempDirectory("corpus-").toRealPath();
         boolean restricted = scenario.equals("S03-default");
         boolean reference = scenario.equals("F04-config");
         List<String> selected = E01Corpus.prepare(base, restricted || reference ? "F01-auto" : scenario);
@@ -197,7 +283,8 @@ public final class WorkerTrial {
         TaskCoordinator.InputTask task = tasks.startProject(plan, new WorkspaceRegistry(UUID.randomUUID(), state));
         UUID workspace = task.request().workspaceId();
         TaskReceipt receipt = tasks.await(workspace, task.id());
-        TaskState expected = scenario.equals("F16-overlay") ? TaskState.PARTIAL : TaskState.SUCCEEDED;
+        TaskState expected = scenario.equals("F16-overlay") || scenario.equals("S04")
+                ? TaskState.PARTIAL : TaskState.SUCCEEDED;
         if (receipt.state() != expected) {
             throw new AssertionError(scenario + " 任务状态异常 " + receipt.state() + " / " + receipt.reason());
         }

@@ -17,26 +17,43 @@ class NativeTrialTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
 
-    def test_signed_worker_packages_only_protocol_and_config_dependencies(self):
-        for name in ("prism-analysis-worker", "jackson-annotations", "jackson-core", "jackson-databind",
-                     "snakeyaml-engine", "unexpected"):
+    def test_signed_worker_packages_only_protocol_config_and_ecj_dependencies(self):
+        markers = {
+            "prism-analysis-worker": "io/foliumprism/worker/protocol/WorkerMain.class",
+            "jackson-annotations": "com/fasterxml/jackson/annotation/JsonProperty.class",
+            "jackson-core": "tools/jackson/core/json/JsonFactory.class",
+            "jackson-databind": "tools/jackson/databind/json/JsonMapper.class",
+            "snakeyaml-engine": "org/snakeyaml/engine/v2/api/lowlevel/Parse.class",
+            "ecj": "org/eclipse/jdt/internal/compiler/Compiler.class",
+        }
+        for name in (*markers, "prism-analysis-core", "org.eclipse.jdt.core", "jna", "unexpected"):
             with zipfile.ZipFile(self.root / (name + "-trial.jar"), "w") as jar:
-                if name == "prism-analysis-worker":
-                    jar.writestr("io/foliumprism/worker/protocol/WorkerMain.class", b"")
-                if name == "snakeyaml-engine":
-                    jar.writestr("org/snakeyaml/engine/v2/api/lowlevel/Parse.class", b"")
+                jar.writestr(markers.get(name, "other.class"), b"")
+
+        def jlink(command, check):
+            lib = command[-1] / "lib"
+            lib.mkdir(parents=True)
+            with zipfile.ZipFile(lib / "jrt-fs.jar", "w") as jar:
+                jar.writestr("META-INF/services/java.nio.file.spi.FileSystemProvider", b"provider")
+
         with patch.object(verify, "libraries", self.root), patch("subprocess.check_output", return_value="/jdk"), \
-                patch("subprocess.run"):
+                patch("subprocess.run", side_effect=jlink) as link:
             verify.package_runtime(self.root / "app")
             packed = self.root / "app/Resources/worker/lib"
             self.assertEqual({"worker.jar", "jackson-annotations.jar", "jackson-core.jar", "jackson-databind.jar",
-                              "snakeyaml-engine.jar"}, {jar.name for jar in packed.iterdir()})
-            yaml = self.root / "snakeyaml-engine-trial.jar"
-            with zipfile.ZipFile(yaml, "w"):
-                pass
-            with self.assertRaises(KeyError):
-                verify.package_runtime(self.root / "incomplete")
-            yaml.unlink()
+                              "snakeyaml-engine.jar", "ecj.jar"}, {jar.name for jar in packed.iterdir()})
+            link.side_effect = None
+            with self.assertRaises(FileNotFoundError):
+                verify.package_runtime(self.root / "missing-jrt")
+            for name, entry in markers.items():
+                jar = self.root / (name + "-trial.jar")
+                with zipfile.ZipFile(jar, "w"):
+                    pass
+                with self.subTest(name=name), self.assertRaises(KeyError):
+                    verify.package_runtime(self.root / ("incomplete-" + name))
+                with zipfile.ZipFile(jar, "w") as restored:
+                    restored.writestr(entry, b"")
+            (self.root / "ecj-trial.jar").unlink()
             with self.assertRaises(ValueError):
                 verify.package_runtime(self.root / "missing")
 
@@ -58,10 +75,13 @@ class NativeTrialTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify.prepare_host(libraries, self.root / "invalid", "bad")
 
-    def test_supervisor_requires_config_checks_and_never_forwards_synthetic_secrets(self):
-        passed = "受限配置样例复核通过\n"
+    def test_supervisor_requires_config_and_java_and_never_forwards_synthetic_secrets(self):
+        config = "受限配置样例复核通过\n"
+        java = "受限 Java 样例复核通过\n"
+        passed = config + java
         with patch("builtins.print") as report:
-            for out, err in (("", ""), (passed + "synthetic_secret", ""), (passed, "synthetic_source_first")):
+            for out, err in ((config, ""), (java, ""), (passed + java, ""),
+                             (passed + "synthetic_secret", ""), (passed, "synthetic_source_first")):
                 with self.assertRaises(RuntimeError):
                     verify.report_supervisor(subprocess.CompletedProcess([], 0, out, err))
             report.assert_not_called()
