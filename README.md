@@ -59,7 +59,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 [资源预算](prism-analysis-core/src/main/java/io/foliumprism/api/task/enums/ResourceLimit.java)可按请求下调。工作集和暂存按宿主申报的字节预留，工作单元未退出时继续占用额度。诊断使用固定分类与获准的逻辑位置，超出展示上限仍保留分类计数。
 
-测试使用受控执行结果。主动少选仓库、缺少配置等情况可保留完整的已选范围。已选文件处理失败时，仅经核验的独立部分可作为 `PARTIAL` 返回。无可用结果时任务失败。当前结果引用只在本次宿主会话内有效，不写入磁盘。真实解析和快照恢复仍待后续步骤接入。
+测试使用受控执行结果。主动少选仓库、缺少配置等情况可保留完整的已选范围。已选文件处理失败时，仅经核验的独立部分可作为 `PARTIAL` 返回。无可用结果时任务失败。当前结果引用只在本次宿主会话内有效，不写入磁盘。工程解析通过 `startProject` 接入受限 Worker，快照恢复仍待后续步骤接入。
 
 ### 统一执行资源与并发控制
 
@@ -122,7 +122,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 - [分析准入检查](prism-analysis-core/src/main/java/io/foliumprism/execution/isolation/WorkerIsolation.java)适用于 `analyze` 及其内部扫描、分析重试、指定来源的 `doctor`、`workspace init` 及片段回源。先核对当次授权、在途额度、系统和 JDK 系列、协议、策略及宿主构建时绑定的应用摘要。再用受控输入完成受限启动、握手、往返与回收，成功后才创建文件访问器。分析隔离预检失败不探测目标，不降级为清单。
 - [macOS 启动器](prism-analysis-core/src/main/java/io/foliumprism/execution/platform/macos/MacOsWorker.java)只选择与宿主分装的固定应用，在启动前和输入交付前分别核对包与运行进程。辅助程序清空环境、关闭多余句柄、核验沙盒、设置资源限制，使用包内运行时从 JNI 启动固定入口。普通 JVM 和实验策略不能替代这一过程。
-- [输入交付](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)复核授权、物理根和固定字节后按模块分配只读槽位。[Core](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/WorkerProtocol.java) 和 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/protocol/WorkerMain.java) 使用独立的 `worker_protocol=1`，在专有管道传输有界 JSONL。每块最多 96 KiB 原始字节，单文件可跨多帧。序号、身份、长度、摘要、封口、结果位置、尾帧和正常退出均须核验。普通输入任务只核验槽位，工程预检和模块分析协商 `FEIGN_V1`，同一次交接返回配置、Java 事实及直接 MVC 与 Feign 注解坐标。`MVC_V1`（旧版 MVC）、`PROJECT_V1`（配置与 Java）和 `CONFIG_V1`（仅配置）保留原有响应格式。
+- [输入交付](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)复核授权、物理根和固定字节后按模块分配只读槽位。[Core](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/WorkerProtocol.java) 和 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/protocol/WorkerMain.java) 通过 [PrismLink V1](#prismlink-内部协议) 在专有管道传输有界 JSONL。每块最多 96 KiB 原始字节，单文件可跨多帧。序号、身份、长度、摘要、封口、结果位置、尾帧和正常退出均须核验。
 - [进程监督](prism-analysis-core/src/main/java/io/foliumprism/execution/WorkerProcess.java)在预检和模块处理之间共用一个进程名额，与扫描许可分开。使用两条短期平台线程处理协议和错误流。任务总时限包括预检和排队，预检与各模块共享日志上限。撤权、超时、崩溃或协议异常均停止交付。回收超时保留相关额度，重试须重新准入和固定输入。
 
 当前策略 `macos-app-sandbox-v3` 不为 Worker 分配可写的任务临时区。JVM 堆、直接内存、元空间分别限制为 512、128、128 MiB。宿主在放行管道前取首个 RSS 样本，之后循环检查直至进程退出，每轮最多等待 20 ms。1 GiB 等值允许，首次观测超额或确认 JVM 内存耗尽时终止并返回 `RESOURCE_LIMIT`，监测失效返回 `UNSUPPORTED`。采样可能漏掉短时峰值。已有有效样本后内核若明确报告进程消失，宿主最多等 20 ms 确认退出，仍核对退出码及协议完整性。
@@ -150,6 +150,31 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 ```
 
 可选 `--with-aliases` 额外检查已绑定的本机测试地址 `192.0.2.51`、`198.51.100.51`、`2001:db8:1::51`、`2001:db8:2::51`。脚本不修改网络，不连接未能绑定的地址。步骤 32 对实际发行物补验隔离实网、系统 DNS、宿主转发和独立流量记录。
+
+### PrismLink 内部协议
+
+Core 在打开目标目录前用一字节受控输入预检。每个模块使用独立通道，沿用同一份[能力计划](prism-analysis-core/src/main/java/io/foliumprism/execution/capability/AnalysisPlan.java)。独立清单不启动 Worker，固定输入任务的能力集合为空，完整工程启用下表四项。调用方无需配置协议。
+
+| 能力 | 直接依赖 | 对应输入和输出 |
+| --- | --- | --- |
+| `CONFIG` | 无 | YAML 和 Properties 的受限配置字段或拒绝原因 |
+| `JAVA` | 无 | 同模块 Java 声明、调用、位置和诊断 |
+| `SPRING_MVC` | `JAVA` | 控制器与服务端直接映射证据 |
+| `OPEN_FEIGN` | `JAVA` | 客户端接口与直接请求映射证据 |
+
+例如只请求 `OPEN_FEIGN` 时，Core 补齐 `JAVA`，不会另外提取配置或 MVC。两项框架能力同时启用时复用同一模块的语法树和绑定。服务身份判定和跨仓匹配仍由 Core 完成。
+
+- 握手包含 `protocol="PrismLink"`、`version=1` 和按名称排序的能力与版本对。Worker 必须精确确认。未知、缺项、多项和版本不符均在发送源码前拒绝，不自动降级。
+- FACT 和 PROBLEM 统一携带能力、代码、槽位、文件和载荷。[宿主接收器](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/FactDispatcher.java)复核每项证据，分别核对已启用框架的数量，保留零命中与解析拒绝的区别。
+- 扩展时在 [Core](prism-analysis-core/src/main/java/io/foliumprism/execution/capability/CapabilityRegistry.java) 和 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/protocol/CapabilityRegistry.java) 同步登记能力、事实版本、依赖和输入范围，配套实现提取与校验。仅允许随发行物编入的实现。兼容扩展沿用协议版本，破坏握手或帧结构的变更须另行升级。
+- 旧 `worker_protocol=1` 只保留显式兼容入口，固定为 `VERIFY_INPUT`、`CONFIG_V1`、`PROJECT_V1`、`MVC_V1` 和 `FEIGN_V1`。旧版 MVC 快捷注解仍限 GET、POST。正式环境须成对更新宿主和 Worker。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=CapabilityRegistryTest,AnalysisPlanTest,PrismLink*Test,WorkerProtocolTest,WorkerIsolationTest' test
+./mvnw -B -ntp -pl prism-analysis-worker '-Dtest=CapabilityRegistryTest,WorkerMainTest,JavaModuleTest,*CapabilitiesTest' test
+```
+
+完整构建覆盖所有 16 种请求组合及新旧投影对照。macOS 受限验证另用[步骤 11 的整图摘要](prism-analysis-worker/src/test/native/macos/graphs-bf5fb80.json)检查 31 组共 33 张语义图，独立核对 E01 人工答案。
 
 ### 语义事实与不确定性
 
@@ -263,7 +288,8 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 | `execution` | 宿主共享额度、任务线程、定时器、进程监督和自检 | `ExecutionResources`、`WorkerProcess`、`ProbeProcess` |
 | `execution.isolation` | 运行环境兼容性、逐次预检及会话 | `WorkerRuntime`、`WorkerIsolation` |
 | `execution.platform.macos` | 签名校验、固定程序启动、进程内存监测 | `MacOsWorker`、`MacCodeSignature`、`SecurityNative` |
-| `execution.protocol` | 分块传输输入与响应核验 | `WorkerProtocol` |
+| `execution.capability` | 内置能力契约、依赖解析与执行范围 | `AnalysisPlan`、`CapabilityRegistry` |
+| `execution.protocol` | PrismLink 协商、分块交付与事实核验 | `WorkerProtocol`、`PrismLink`、`FactDispatcher` |
 | `execution.exception` | 受控进程错误 | `WorkerException` |
 | `execution.policy` | 受信宿主的并发与关闭策略 | `ExecutionPolicy` |
 | `execution.enums` | Worker 输入类别 | `WorkerInput` |
