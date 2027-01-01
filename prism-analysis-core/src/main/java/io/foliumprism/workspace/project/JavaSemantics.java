@@ -19,6 +19,7 @@ import io.foliumprism.resolution.Option;
 import io.foliumprism.resolution.enums.State;
 import io.foliumprism.resolution.enums.Verdict;
 import io.foliumprism.workspace.input.JavaFacts;
+import io.foliumprism.workspace.input.JavaFacts.Annotation;
 import io.foliumprism.workspace.input.JavaFacts.Call;
 import io.foliumprism.workspace.input.JavaFacts.Declaration;
 import io.foliumprism.workspace.input.JavaFacts.Target;
@@ -46,6 +47,11 @@ final class JavaSemantics {
         }
     }
 
+    /**
+     * 只有整文件失败会扣除可用文件数，局部语法恢复或缺少槽位同样可能漏掉处理方法
+     */
+    record Coverage(int failures, boolean incomplete) {}
+
     private final Map<String, List<Located>> declarations = new HashMap<>();
     private final ModelVersion version;
     private final TaskBudget budget;
@@ -62,14 +68,18 @@ final class JavaSemantics {
     /**
      * 只统计已归属且整文件失败的源码，缺少框架制品等诊断不改变独立的语言绑定
      */
-    int contribute(String moduleId, List<SemanticRecord> files, Map<String, JavaFacts> inputs, MvcSemantics mvc) {
+    Coverage contribute(String moduleId, List<SemanticRecord> files, Map<String, JavaFacts> inputs,
+                        MvcSemantics mvc, FeignSemantics feign) {
         int failed = 0;
+        boolean incomplete = false;
         for (SemanticRecord file : files) {
             check.run();
             JavaFacts facts = inputs.get(file.id());
             if (facts == null) {
+                incomplete = true;
                 continue;
             }
+            incomplete |= facts.diagnostics().contains(TaskCode.SYNTAX_ERROR.name());
             if (facts.failed()) {
                 failed++;
             }
@@ -84,7 +94,7 @@ final class JavaSemantics {
             }
             declarations.put(file.id(), symbols);
             if (!facts.annotations().isEmpty()) {
-                mvc.contribute(symbols, facts.annotations());
+                annotations(symbols, facts.annotations(), mvc, feign);
             }
         }
         for (SemanticRecord file : files) {
@@ -97,7 +107,30 @@ final class JavaSemantics {
                 }
             }
         }
-        return failed;
+        return new Coverage(failed, incomplete);
+    }
+
+    /**
+     * 两类框架注解可出现在同一文件，按声明分组一次，具体方法归属由对应的类型决定
+     */
+    private void annotations(List<Located> symbols, List<Annotation> annotations, MvcSemantics mvc, FeignSemantics feign) {
+        Map<Integer, List<Annotation>> grouped = new HashMap<>();
+        boolean client = false;
+        boolean controller = false;
+        for (Annotation annotation : annotations) {
+            check.run();
+            switch (annotation.name()) {
+                case "FeignClient" -> client = true;
+                case "Controller", "RestController" -> controller = true;
+            }
+            grouped.computeIfAbsent(annotation.declaration(), ignored -> new ArrayList<>()).add(annotation);
+        }
+        if (controller) {
+            mvc.contribute(symbols, grouped);
+        }
+        if (client) {
+            feign.contribute(symbols, grouped);
+        }
     }
 
     private Located locate(Fact fact, String role, Location location) {

@@ -21,8 +21,10 @@ import io.foliumprism.workspace.git.GitState;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -86,6 +88,20 @@ public final class ProjectIndex {
     private void contribute(ProjectInput input, TaskBudget budget, Consumer<SemanticRecord> add, Progress progress) {
         ModelVersion version = input.version();
         List<SemanticRecord> mappings = new ArrayList<>();
+        List<SemanticRecord> targets = new ArrayList<>();
+        List<FeignSemantics.Request> requests = new ArrayList<>();
+        Set<String> incomplete = new HashSet<>();
+        Set<Optional<String>> missingBindings = new HashSet<>();
+        Map<String, SemanticRecord> evidence = new HashMap<>();
+        // 建图期间仅暂存框架匹配需要的记录引用，统一在图中核算预算和校验版本
+        Consumer<SemanticRecord> framework = record -> {
+            add.accept(record);
+            switch (record.fact().type()) {
+                case SERVICE -> targets.add(record);
+                case SOURCE_EVIDENCE, CONFIG -> evidence.put(record.id(), record);
+                default -> {}
+            }
+        };
         add.accept(version.record(new Workspace(input.name())));
         for (ProjectInput.Unit unit : input.units()) {
             progress.module(unit.project().index());
@@ -98,6 +114,8 @@ public final class ProjectIndex {
                 gaps.put(repository.id(), unit.coverage().gaps());
             }
             if (!unit.coverage().sourceRoot()) {
+                // 未命名的缺根仓可能对应任一请求，已明确绑定的仓只影响同名目标
+                missingBindings.add(Optional.ofNullable(unit.binding()));
                 continue;
             }
             List<String> roots = new ArrayList<>();
@@ -107,15 +125,28 @@ public final class ProjectIndex {
             add.accept(module);
             List<SemanticRecord> configs = files(unit, module, add, progress);
             String serviceId = ServiceIdentity.contribute(version, repository, module, input.environment(),
-                    unit.binding(), unit.coverage().configurations(), configs, add);
+                    unit.binding(), unit.coverage().configurations(), configs, framework);
             if (!input.javaFacts().isEmpty()) {
                 JavaSemantics java = new JavaSemantics(version, budget, add, progress::check);
-                MvcSemantics mvc = new MvcSemantics(serviceId, budget, progress::check, add, mappings);
-                javaFailures += java.contribute(module.id(), sources.get(module.id()), input.javaFacts(), mvc);
+                MvcSemantics mvc = new MvcSemantics(serviceId, budget, progress::check, framework, mappings);
+                FeignSemantics feign = new FeignSemantics(serviceId, budget, progress::check, framework, requests);
+                JavaSemantics.Coverage coverage = java.contribute(module.id(), sources.get(module.id()),
+                        input.javaFacts(), mvc, feign);
+                javaFailures += coverage.failures();
+                if (coverage.incomplete() || !unit.coverage().gaps().isEmpty()) {
+                    incomplete.add(serviceId);
+                }
             }
         }
         progress.module(0);
         endpoints = new EndpointCatalog(mappings, progress::check, add);
+        // 所有仓库贡献完成后再定位服务，避免按发现顺序选中第一个同名目标
+        FeignResolver resolver = new FeignResolver(budget, progress::check, add, targets, endpoints,
+                input.environment(), evidence, incomplete, missingBindings);
+        for (FeignSemantics.Request request : requests) {
+            progress.check();
+            resolver.resolve(request);
+        }
     }
 
     /**

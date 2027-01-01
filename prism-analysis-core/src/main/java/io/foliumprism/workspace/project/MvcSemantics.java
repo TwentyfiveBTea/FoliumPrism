@@ -10,13 +10,12 @@ import io.foliumprism.model.entity.Entity;
 import io.foliumprism.model.entity.MvcMapping;
 import io.foliumprism.model.entity.MvcMapping.Input;
 import io.foliumprism.model.entity.MvcMapping.Route;
-import io.foliumprism.model.evidence.EvidenceSource.Location;
 import io.foliumprism.model.relation.Relation;
 import io.foliumprism.model.symbol.Symbol;
 import io.foliumprism.model.symbol.enums.SymbolKind;
 import io.foliumprism.workspace.input.JavaFacts.Annotation;
-import io.foliumprism.workspace.input.JavaFacts.Attribute;
 import io.foliumprism.workspace.project.JavaSemantics.Located;
+import io.foliumprism.workspace.project.MappingEvidence.Mapping;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -34,32 +33,12 @@ import static io.foliumprism.model.enums.RelationKind.HANDLED_BY;
 record MvcSemantics(String serviceId, TaskBudget budget, Runnable check, Consumer<SemanticRecord> add,
                     List<SemanticRecord> endpoints) {
 
-    /**
-     * 导入、注解和公共条件由各展开项共享，路径属性仅引用该项对应的值和常量来源
-     */
-    private record Mapping(Input input, List<SemanticRecord> common, List<List<SemanticRecord>> paths) {
-
-        List<SemanticRecord> evidence(int pathIndex) {
-            if (paths.isEmpty()) {
-                return common;
-            }
-            List<SemanticRecord> selected = new ArrayList<>(common);
-            selected.addAll(paths.get(pathIndex));
-            return selected;
-        }
-    }
-
     private record Controller(Input type, List<SemanticRecord> prefixes) {}
 
     /**
      * 每个文件单独按声明顺序归属方法，避免同名类型跨文件借用控制器
      */
-    void contribute(List<Located> symbols, List<Annotation> annotations) {
-        Map<Integer, List<Annotation>> byDeclaration = new HashMap<>();
-        for (Annotation annotation : annotations) {
-            check.run();
-            byDeclaration.computeIfAbsent(annotation.declaration(), ignored -> new ArrayList<>()).add(annotation);
-        }
+    void contribute(List<Located> symbols, Map<Integer, List<Annotation>> byDeclaration) {
         Map<String, List<Controller>> controllers = new HashMap<>();
         for (int index = 0; index < symbols.size(); index++) {
             check.run();
@@ -67,7 +46,7 @@ record MvcSemantics(String serviceId, TaskBudget budget, Runnable check, Consume
             Symbol symbol = (Symbol) located.record().fact();
             List<Annotation> items = byDeclaration.getOrDefault(index, List.of());
             if (symbol.kind() == SymbolKind.TYPE) {
-                String name = symbol.owner().equals("<default>") ? symbol.name() : symbol.owner() + "." + symbol.name();
+                String name = located.typeName();
                 controllers.put(name, controllers(located, items));
             } else if (symbol.kind() == SymbolKind.METHOD && !items.isEmpty()) {
                 List<Controller> parents = controllers.getOrDefault(symbol.owner(), List.of());
@@ -96,7 +75,7 @@ record MvcSemantics(String serviceId, TaskBudget budget, Runnable check, Consume
         List<SemanticRecord> sources = new ArrayList<>();
         List<Mapping> mappings = new ArrayList<>();
         for (int i = 0; i < items.size(); i++) {
-            Mapping mapping = locate(type.record(), items.get(i), items.get(i).ordinal());
+            Mapping mapping = new MappingEvidence(check, add).locate(type.record(), items.get(i));
             if (items.get(i).name().equals("RequestMapping") || items.get(i).name().equals("UNRESOLVED_MAPPING")) {
                 mappings.add(mapping);
             } else {
@@ -128,7 +107,7 @@ record MvcSemantics(String serviceId, TaskBudget budget, Runnable check, Consume
 
     private void methods(Located method, List<Annotation> items, List<Controller> parents) {
         for (int index = 0; index < items.size(); index++) {
-            Mapping mapping = locate(method.record(), items.get(index), items.get(index).ordinal());
+            Mapping mapping = new MappingEvidence(check, add).locate(method.record(), items.get(index));
             int annotation = items.get(index).ordinal();
             int start = endpoints.size();
             for (Controller parent : parents) {
@@ -166,57 +145,5 @@ record MvcSemantics(String serviceId, TaskBudget budget, Runnable check, Consume
             add.accept(endpoint.version().record(new ModelDiagnostic(endpoint.id(), code, RESOLVE, 0),
                     Basis.derive("mvc.uncertain", "1", List.of(), List.of(endpoint))));
         }
-    }
-
-    /**
-     * 在符号下按注解及属性顺序定位。角色和序号不依赖原文坐标
-     */
-    private Mapping locate(SemanticRecord owner, Annotation annotation, int index) {
-        List<SemanticRecord> evidence = new ArrayList<>();
-        String id = evidence(owner, annotation.location(), "mvc.annotation", index, evidence);
-        if (annotation.imported() != null) {
-            evidence(owner, annotation.imported(), "mvc.import", index, evidence);
-        }
-        List<MvcMapping.Attribute> attributes = new ArrayList<>();
-        List<List<SemanticRecord>> paths = new ArrayList<>();
-        int valueIndex = 0;
-        int pathIndex = 0;
-        for (Attribute item : annotation.attributes()) {
-            check.run();
-            int ordinal = attributes.size();
-            int path = switch (item.key()) {
-                case "value" -> valueIndex++;
-                case "path" -> pathIndex++;
-                default -> -1;
-            };
-            if (path == paths.size()) {
-                paths.add(new ArrayList<>());
-            }
-            List<SemanticRecord> sources = path < 0 ? evidence : paths.get(path);
-            String value = evidence(owner, item.location(), "mvc.attribute." + index, ordinal, sources);
-            int position = 0;
-            for (Location location : item.sources()) {
-                // 直接字面量的使用处与取值处重合，只登记一次
-                if (!location.range().equals(item.location().range())) {
-                    evidence(owner, location, "mvc.source." + index + "." + ordinal, position++, sources);
-                }
-            }
-            attributes.add(new MvcMapping.Attribute(item.key(), item.value(), value, item.restricted()));
-        }
-        Input input = new Input(annotation.name(), attributes, id);
-        if (paths.size() > 1 && MvcMapping.prefixes(input).size() == 1) {
-            // 别名冲突或未解时保留两侧全部取值证据
-            paths.forEach(evidence::addAll);
-            paths.clear();
-        }
-        return new Mapping(input, evidence, paths);
-    }
-
-    private String evidence(SemanticRecord owner, Location location, String role, int ordinal,
-                            List<SemanticRecord> evidence) {
-        SemanticRecord source = owner.version().record(location.evidence(owner.id(), role, ordinal));
-        add.accept(source);
-        evidence.add(source);
-        return source.id();
     }
 }
