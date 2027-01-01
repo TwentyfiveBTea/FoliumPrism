@@ -108,12 +108,45 @@ public final class EvidenceSource {
      */
     public SourceEvidence evidence(String ownerId, String role, int ordinal, int startUtf16, int endUtf16)
             throws WorkspaceException {
+        return location(startUtf16, endUtf16).evidence(ownerId, role, ordinal);
+    }
+
+    /**
+     * 在原文释放前核对区间，允许等待同模块声明齐备后再绑定证据归属
+     */
+    public Location location(int startUtf16, int endUtf16) throws WorkspaceException {
         boolean config = fingerprint.kind() == FingerprintKind.PROJECTION;
         if (startUtf16 >= endUtf16 || config && projectedRanges.getOrDefault(startUtf16, -1) != endUtf16) {
             throw new WorkspaceException(INVALID_INPUT);
         }
         SourceText.Range range = text.range(startUtf16, endUtf16);
         EvidenceOrigin origin = config ? EvidenceOrigin.CONFIG : EvidenceOrigin.SOURCE;
-        return SourceEvidence.located(ownerId, role, ordinal, origin, fileId, fingerprint.digest(), range);
+        return new Location(origin, fileId, fingerprint.digest(), range);
+    }
+
+    /**
+     * 已核验的坐标和指纹，不持有定位上下文或文件内容
+     */
+    public static final class Location {
+
+        private final EvidenceOrigin origin;
+        private final String fileId;
+        private final String fingerprint;
+        private final SourceText.Range range;
+
+        private Location(EvidenceOrigin origin, String fileId, String fingerprint, SourceText.Range range) {
+            this.origin = origin;
+            this.fileId = fileId;
+            this.fingerprint = fingerprint;
+            this.range = range;
+        }
+
+        public SourceText.Range range() {
+            return range;
+        }
+
+        public SourceEvidence evidence(String ownerId, String role, int ordinal) {
+            return SourceEvidence.located(ownerId, role, ordinal, origin, fileId, fingerprint, range);
+        }
     }
 }
