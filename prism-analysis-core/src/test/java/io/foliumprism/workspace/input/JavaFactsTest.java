@@ -16,6 +16,24 @@ import static org.junit.jupiter.api.Assertions.*;
 class JavaFactsTest {
 
     @Test
+    void preservesAnnotationOriginsAndDoesNotExposeValuesInDiagnostics() throws Exception {
+        String file = "file_" + "1".repeat(64);
+        EvidenceSource source = EvidenceSource.javaSource(file, UTF_8.encode("@GetMapping(\"/items\") void get() {}"));
+        JavaFacts.Declaration method = new JavaFacts.Declaration(SymbolKind.METHOD, "A", "get", List.of(),
+                Binding.VERIFIED, source.location(22, 32));
+        JavaFacts.Attribute attribute = new JavaFacts.Attribute("value", "/items", source.location(12, 20), List.of());
+        JavaFacts.Annotation mapping = new JavaFacts.Annotation(0, "GetMapping", source.location(0, 21),
+                null, List.of(attribute), 0);
+        List<JavaFacts.Annotation> annotations = new ArrayList<>(List.of(mapping));
+        JavaFacts facts = new JavaFacts(List.of(method), List.of(), List.of(), false, annotations);
+        annotations.clear();
+        assertEquals(List.of(mapping), facts.annotations());
+        assertFalse(attribute.toString().contains("/items"));
+        assertThrows(IllegalArgumentException.class,
+                () -> new JavaFacts(List.of(), List.of(), List.of("SYNTAX_ERROR"), true, List.of(mapping)));
+    }
+
+    @Test
     void freezesCheckedJavaRangesWithoutKeepingSourceText() throws WorkspaceException {
         String file = "file_" + "a".repeat(64);
         EvidenceSource source = EvidenceSource.javaSource(file, UTF_8.encode("\r\nclass Sample{}"));

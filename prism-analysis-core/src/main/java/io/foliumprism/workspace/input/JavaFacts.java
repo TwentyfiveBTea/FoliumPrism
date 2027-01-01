@@ -11,21 +11,72 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * 宿主按文件复核后的语言事实，仅保留声明、调用、固定分类及原文坐标
+ * 宿主按文件复核后的语言事实，保留声明、调用、固定分类、注解的受限投影及原文坐标
  * 声明按源码顺序排列，跨文件引用在同一模块全部到齐后解析
  */
-public record JavaFacts(List<Declaration> declarations, List<Call> calls, List<String> diagnostics, boolean failed) {
+public record JavaFacts(List<Declaration> declarations, List<Call> calls, List<String> diagnostics, boolean failed,
+                        List<Annotation> annotations) {
 
     private static final Set<String> DIAGNOSTICS = Set.of("SYNTAX_ERROR", "MISSING_DEPENDENCY",
             "BINDING_CONFLICT", "UNRESOLVED_REFERENCE");
 
+    public JavaFacts(List<Declaration> declarations, List<Call> calls, List<String> diagnostics, boolean failed) {
+        this(declarations, calls, diagnostics, failed, List.of());
+    }
+
     public JavaFacts {
+        annotations = List.copyOf(annotations);
         declarations = List.copyOf(declarations);
         calls = List.copyOf(calls);
         diagnostics = List.copyOf(diagnostics);
-        if (!DIAGNOSTICS.containsAll(diagnostics) || Set.copyOf(diagnostics).size() != diagnostics.size()
-                || failed && (!declarations.isEmpty() || !calls.isEmpty() || !diagnostics.contains("SYNTAX_ERROR"))) {
+        int count = declarations.size();
+        if (annotations.stream().anyMatch(item -> item.declaration() < 0 || item.declaration() >= count)
+                || !DIAGNOSTICS.containsAll(diagnostics) || Set.copyOf(diagnostics).size() != diagnostics.size()
+                || failed && (!annotations.isEmpty() || !declarations.isEmpty()
+                || !calls.isEmpty() || !diagnostics.contains("SYNTAX_ERROR"))) {
             throw new IllegalArgumentException("Java 文件状态与事实不一致");
+        }
+    }
+
+    /**
+     * 已按原文复核的直接注解。声明序号从零开始，全限定写法没有独立的导入证据
+     */
+    public record Annotation(int declaration, String name, Location location, Location imported,
+                             List<Attribute> attributes, int ordinal) {
+
+        public Annotation {
+            if (ordinal < 0) {
+                throw new IllegalArgumentException("注解序号无效");
+            }
+            Objects.requireNonNull(name);
+            Objects.requireNonNull(location);
+            attributes = List.copyOf(attributes);
+        }
+    }
+
+    /**
+     * 数组按元素保留位置，未知值为 null。常量来源与属性使用处分别留证
+     */
+    public record Attribute(String key, String value, Location location, List<Location> sources,
+                            boolean restricted) {
+
+        public Attribute(String key, String value, Location location, List<Location> sources) {
+            this(key, value, location, sources, false);
+        }
+
+        public Attribute {
+            if (restricted && value != null) {
+                throw new IllegalArgumentException("受限注解属性不得携带原值");
+            }
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(location);
+            sources = List.copyOf(sources);
+        }
+
+        @Override
+        @JsonValue
+        public String toString() {
+            return "注解属性已省略";
         }
     }
 
