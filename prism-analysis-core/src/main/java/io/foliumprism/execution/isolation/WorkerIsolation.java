@@ -87,8 +87,8 @@ public final class WorkerIsolation {
         // 空白编译单元占一个字节，最小输入预算也可执行正对照
         ByteBuffer bytes = UTF_8.encode(" ");
         String probeId = CanonicalJson.hash(List.of("worker-probe", UUID.randomUUID().toString()));
-        Module probe = new Module(UUID.randomUUID(), "module_" + probeId,
-                List.of(new Slot("file_" + probeId, "JAVA", bytes)), true);
+        Module probe = Module.project(UUID.randomUUID(), "module_" + probeId,
+                List.of(new Slot("file_" + probeId, "JAVA", bytes)));
         try {
             session.transfer(probe, () -> {});
         } catch (TaskException failure) {
@@ -167,6 +167,13 @@ public final class WorkerIsolation {
          * 在同一监督范围交付已封闭的配置事实，交付前再次检查授权、时限及日志额度
          */
         public Map<String, FileFingerprint> collect(Module module, Runnable taskCheck, LongPredicate reserve) {
+            return analyze(module, taskCheck, reserve).projections();
+        }
+
+        /**
+         * 只在监督与授权复核均通过后交付同一模块的完整结果
+         */
+        public Delivery analyze(Module module, Runnable taskCheck, LongPredicate reserve) {
             Runnable check = () -> {
                 taskCheck.run();
                 check();
@@ -183,7 +190,7 @@ public final class WorkerIsolation {
                 }
                 logBytes += used;
                 check.run();
-                return delivery.projections();
+                return delivery;
             } catch (TaskException failure) {
                 throw stop(failure.code());
             } catch (WorkerException failure) {

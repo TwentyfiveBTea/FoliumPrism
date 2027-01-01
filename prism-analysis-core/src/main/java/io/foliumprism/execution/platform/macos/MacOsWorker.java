@@ -11,7 +11,6 @@ import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.protocol.WorkerProtocol;
 import io.foliumprism.execution.protocol.WorkerProtocol.Delivery;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
-import io.foliumprism.workspace.input.FileFingerprint;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -21,9 +20,8 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 import java.util.zip.ZipEntry;
@@ -83,7 +81,7 @@ public final class MacOsWorker {
                                    Runnable check, long remainingNanos, long logRemaining, LongPredicate reserve)
             throws IOException, InterruptedException {
         MacOsWorker worker = new MacOsWorker();
-        Map<String, FileFingerprint> projections = new HashMap<>();
+        AtomicReference<Delivery> pending = new AtomicReference<>();
         long used = supervise(resources, () -> worker.start(hash), (input, output) -> {
             try {
                 MacCodeSignature.verifyProcess(worker.child.pid(), hash);
@@ -91,12 +89,12 @@ public final class MacOsWorker {
                 throw new WorkerException(UNSUPPORTED);
             }
             try {
-                projections.putAll(WorkerProtocol.collect(module, input, output, check, budget, reserve));
+                pending.set(WorkerProtocol.analyze(module, input, output, check, budget, reserve));
             } catch (TaskException rejected) {
                 throw new WorkerException(rejected.code());
             }
         }, check, remainingNanos, TimeUnit.MILLISECONDS.toNanos(budget.limit(CLEANUP_MILLIS)), logRemaining);
-        return new Delivery(used, projections);
+        return new Delivery(used, pending.get().projections(), pending.get().javaFacts());
     }
 
     private Process start(String hash) throws IOException {
