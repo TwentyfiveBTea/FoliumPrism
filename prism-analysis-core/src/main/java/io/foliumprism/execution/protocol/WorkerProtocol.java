@@ -3,6 +3,7 @@ package io.foliumprism.execution.protocol;
 import com.fasterxml.jackson.annotation.JsonValue;
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.execution.exception.WorkerException;
+import io.foliumprism.execution.protocol.enums.WorkerCapability;
 import io.foliumprism.identity.CanonicalJson;
 import io.foliumprism.workspace.input.FileFingerprint;
 import io.foliumprism.workspace.input.JavaFacts;
@@ -55,7 +56,7 @@ public final class WorkerProtocol {
      */
     private static final int CHUNK = 128 * 1024 / 4 * 3;
 
-    private final String capability;
+    private final WorkerCapability capability;
     private final InputStream responses;
     private final OutputStream requests;
     private final Runnable check;
@@ -94,7 +95,30 @@ public final class WorkerProtocol {
     /**
      * 单次交接的完整输入，槽位编号从一开始并严格对应列表顺序
      */
-    public record Module(UUID task, String moduleId, List<Slot> slots, boolean extractConfig, boolean extractJava) {
+    public record Module(UUID task, String moduleId, List<Slot> slots, WorkerCapability capability) {
+
+        /**
+         * 请求配置、Java 和控制器映射证据。与原有配置及 Java 工程能力分别协商
+         */
+        public static Module mvc(UUID task, String moduleId, List<Slot> slots) {
+            return new Module(task, moduleId, slots, WorkerCapability.MVC_V1);
+        }
+
+        public Module(UUID task, String moduleId, List<Slot> slots, boolean extractConfig, boolean extractJava) {
+            this(task, moduleId, slots, extractJava ? WorkerCapability.PROJECT_V1
+                    : extractConfig ? WorkerCapability.CONFIG_V1 : WorkerCapability.VERIFY_INPUT);
+            if (extractJava && !extractConfig) {
+                throw new IllegalArgumentException("无效的工作进程能力");
+            }
+        }
+
+        public boolean extractConfig() {
+            return capability != WorkerCapability.VERIFY_INPUT;
+        }
+
+        public boolean extractJava() {
+            return capability == WorkerCapability.MVC_V1 || capability == WorkerCapability.PROJECT_V1;
+        }
 
         public static Module project(UUID task, String moduleId, List<Slot> slots) {
             return new Module(task, moduleId, slots, true, true);
@@ -110,7 +134,8 @@ public final class WorkerProtocol {
 
         public Module {
             Objects.requireNonNull(task);
-            if (extractJava && !extractConfig || !MODULE.matcher(moduleId).matches()
+            Objects.requireNonNull(capability);
+            if (!MODULE.matcher(moduleId).matches()
                     || slots.isEmpty() || slots.size() > FILES.maximum()) {
                 throw new IllegalArgumentException("无效的工作进程模块");
             }
@@ -143,7 +168,7 @@ public final class WorkerProtocol {
 
     private WorkerProtocol(Module module, InputStream fromWorker, OutputStream toWorker,
                            Runnable check, TaskBudget budget) {
-        capability = module.extractJava() ? "PROJECT_V1" : module.extractConfig() ? "CONFIG_V1" : "VERIFY_INPUT";
+        capability = module.capability();
         this.responses = new BufferedInputStream(fromWorker);
         this.requests = toWorker;
         this.check = check;
@@ -215,12 +240,12 @@ public final class WorkerProtocol {
                     && budget.fits(INPUT_BYTES, total, length));
             total += length;
         }
-        send("HELLO", Map.of("worker_protocol", VERSION, "capability", capability,
+        send("HELLO", Map.of("worker_protocol", VERSION, "capability", capability.name(),
                 "input_bytes", total, "frame_bytes", budget.limit(FRAME_BYTES)), null);
         Map<?, ?> ready = receive();
         Object java = ready.get("java");
         require(java instanceof String version && compatibleRuntime(version));
-        expect(ready, "READY", Map.of("worker_protocol", VERSION, "capability", capability, "java", java));
+        expect(ready, "READY", Map.of("worker_protocol", VERSION, "capability", capability.name(), "java", java));
         send("BEGIN", Map.of("language", 21, "files", slots.size()), null);
         MessageDigest digest = digest();
         int index = 0;
@@ -278,8 +303,9 @@ public final class WorkerProtocol {
         for (Slot slot : slots) {
             index++;
             Map<?, ?> frame = receive();
-            boolean java = "PROJECT_V1".equals(capability) && "JAVA".equals(slot.kind);
-            boolean config = !"VERIFY_INPUT".equals(capability) && !"JAVA".equals(slot.kind);
+            boolean mvc = capability == WorkerCapability.MVC_V1;
+            boolean java = (mvc || capability == WorkerCapability.PROJECT_V1) && "JAVA".equals(slot.kind);
+            boolean config = capability != WorkerCapability.VERIFY_INPUT && !"JAVA".equals(slot.kind);
             if ("PROBLEM".equals(frame.get("type"))) {
                 // 文件拒绝帧按槽位有界，全部纳入摘要与计数，展示截断由任务回执负责
                 problems++;
@@ -297,7 +323,8 @@ public final class WorkerProtocol {
                 }
             } else if (java) {
                 JavaReceipt receipt = new JavaReceipt(identity.get("module"), slot);
-                while ("JAVA_DECLARATION".equals(frame.get("code")) || "JAVA_CALL".equals(frame.get("code"))) {
+                while ("JAVA_DECLARATION".equals(frame.get("code")) || "JAVA_CALL".equals(frame.get("code"))
+                        || mvc && "MVC_ANNOTATION".equals(frame.get("code"))) {
                     withinBudget(++retainedRecords <= budget.limit(RECORDS));
                     if (frame.get("targets") instanceof List<?> targets) {
                         withinBudget(targets.size() <= budget.limit(OPTIONS));
@@ -305,6 +332,9 @@ public final class WorkerProtocol {
                     // 嵌套列表、坐标、目标引用与解码字符串按规范帧长度保守计费
                     long bytes = JAVA_RECORD_OVERHEAD_BYTES
                             + JAVA_RETAINED_BYTES_PER_FRAME_BYTE * CanonicalJson.bytes(frame).length;
+                    if ("MVC_ANNOTATION".equals(frame.get("code"))) {
+                        bytes += MvcReceipt.retainedBytes(frame);
+                    }
                     withinBudget(budget.fits(MEMORY_BYTES, retained, bytes) && reserve.test(bytes));
                     retained += bytes;
                     Map<String, Object> payload = new TreeMap<>();
@@ -319,9 +349,13 @@ public final class WorkerProtocol {
                     frame = receive();
                 }
                 JavaFacts parsed = receipt.finish(frame.get("diagnostics"));
-                expect(frame, "FACT", Map.of("file", slot.fileId, "slot", index, "code", "JAVA_END",
+                Map<String, Object> end = new TreeMap<>(Map.of("file", slot.fileId, "slot", index, "code", "JAVA_END",
                         "declarations", parsed.declarations().size(), "calls", parsed.calls().size(),
                         "diagnostics", parsed.diagnostics()));
+                if (mvc) {
+                    end.put("annotations", parsed.annotations().size());
+                }
+                expect(frame, "FACT", end);
                 files.put(slot.fileId, parsed);
                 facts++;
             } else if (config) {

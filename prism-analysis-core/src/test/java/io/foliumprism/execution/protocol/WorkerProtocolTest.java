@@ -292,6 +292,54 @@ class WorkerProtocolTest {
         return WorkerProtocol.analyze(module, input, requests, () -> {}, TaskBudget.defaults(), reserve);
     }
 
+    @Test
+    void negotiatesMvcAndRejectsChangedOriginsEvenWithRecomputedDigests() throws IOException {
+        WorkerProtocol.Delivery result = mvc(UnaryOperator.identity(), TaskBudget.defaults());
+        assertEquals("Controller", result.javaFacts().get(FILE).annotations().getFirst().name());
+        for (String[] change : List.of(new String[]{"\"annotations\":1", "\"annotations\":0"},
+                new String[]{"\"annotation\":\"Controller\"", "\"annotation\":\"RestController\""},
+                new String[]{"\"declaration\":0", "\"declaration\":1"},
+                new String[]{"\"attributes\":[]", "\"attributes\":[],\"raw\":\"synthetic\""},
+                new String[]{"\"source\":[]", "\"source\":[0,4]"},
+                new String[]{"\"start\":0", "\"start\":1"})) {
+            assertThrows(IOException.class, () -> mvc(line -> line.replace(change[0], change[1]), TaskBudget.defaults()));
+        }
+        TaskBudget tight = TaskBudget.defaults().with(ResourceLimit.RECORDS, 1);
+        assertEquals(TaskCode.RESOURCE_LIMIT, assertThrows(WorkerException.class,
+                () -> mvc(UnaryOperator.identity(), tight)).code());
+    }
+
+    private WorkerProtocol.Delivery mvc(UnaryOperator<String> change, TaskBudget budget) throws IOException {
+        String annotation = "@org.springframework.stereotype.Controller";
+        String source = annotation + " class A {}";
+        ByteArrayOutputStream requests = new ByteArrayOutputStream();
+        Module module = Module.mvc(UUID.randomUUID(), MODULE, List.of(new Slot(FILE, "JAVA", UTF_8.encode(source))));
+        InputStream input = new Peer(source, UnaryOperator.identity()) {
+
+            @Override
+            String responses() {
+                String hello = requests.toString(UTF_8);
+                String ready = Peer.response(hello, 1, "READY", Map.of("worker_protocol", 1,
+                        "capability", "MVC_V1", "java", Runtime.version().toString()));
+                int pos = source.indexOf('A');
+                Map<String, Object> item = new TreeMap<>(Map.of("slot", 1, "file", FILE, "code", "JAVA_DECLARATION",
+                        "name", "A", "kind", "TYPE", "binding", "VERIFIED", "signature", List.of(),
+                        "owner", "<default>", "start", pos, "end", pos + 1));
+                item.put("evidence", List.of(pos, pos + 1));
+                String facts = change.apply(Peer.response(hello, 2, "FACT", item)
+                        + Peer.response(hello, 3, "FACT", Map.of("slot", 1, "file", FILE, "code", "MVC_ANNOTATION",
+                        "declaration", 0, "annotation", "Controller", "start", 0, "end", annotation.length(),
+                        "source", List.of(), "attributes", List.of()))
+                        + Peer.response(hello, 4, "FACT", Map.of("slot", 1, "file", FILE, "code", "JAVA_END",
+                        "declarations", 1, "calls", 0, "annotations", 1, "diagnostics", List.of())));
+                return ready + facts + Peer.response(hello, 5, "PROGRESS", Map.of("completed", 1))
+                        + Peer.response(hello, 6, "DONE", Map.of("facts", 3, "problems", 0,
+                        "sha256", CanonicalJson.raw(UTF_8.encode(facts))));
+            }
+        };
+        return WorkerProtocol.analyze(module, input, requests, () -> {}, budget, bytes -> true);
+    }
+
     private FileFingerprint config(String source, Map<String, Object> field, UnaryOperator<String> change)
             throws IOException {
         return config(source, field, change, TaskBudget.defaults());
