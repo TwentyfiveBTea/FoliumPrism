@@ -23,6 +23,26 @@ class MvcMappingTest {
             """;
 
     @Test
+    void extendedShortcutsUseNegotiatedCapabilityWithoutChangingLegacyFrames() {
+        String text = """
+                import org.springframework.cloud.openfeign.FeignClient;
+                import org.springframework.web.bind.annotation.PutMapping;
+                import org.springframework.web.bind.annotation.DeleteMapping;
+                @FeignClient("orders") interface Client { @PutMapping void ignored(); }
+                @org.springframework.stereotype.Controller class Orders {
+                    @PutMapping("/orders") void replace() {}
+                    @DeleteMapping("/orders") void remove() {}
+                    @org.springframework.web.bind.annotation.PatchMapping("/orders") void update() {}
+                    @other.DeleteMapping void skip() {}
+                }
+                """;
+        assertEquals(List.of("Controller"), project(text).annotations().stream()
+                .map(MvcAnnotation::annotation).toList());
+        assertEquals(List.of("FeignClient", "PutMapping", "Controller", "PutMapping", "DeleteMapping", "PatchMapping"),
+                FeignClientTest.project(text).annotations().stream().map(MvcAnnotation::annotation).toList());
+    }
+
+    @Test
     void methodMappingsKeepConditionsAndEnumLeavesWithoutInferringMissingMethods() {
         String text = IMPORTS + """
                 class Products {

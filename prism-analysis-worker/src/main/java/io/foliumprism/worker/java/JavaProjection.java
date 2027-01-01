@@ -26,14 +26,21 @@ public record JavaProjection(List<Declaration> declarations, List<Call> calls,
      * 同一模块的槽位在独立类型环境中解析，只读内存输入，取消信号原样传播
      */
     public static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check) {
-        return files.isEmpty() ? Map.of() : JavaModule.read(files, check, false);
+        return JavaModule.read(files, check, JavaModule.Annotations.NONE);
     }
 
     /**
      * 在同一次模块解析中增加 MVC 直接注解证据，名称仅根据源码判定
      */
     public static Map<String, JavaProjection> readMvc(Map<String, ByteBuffer> files, Runnable check) {
-        return files.isEmpty() ? Map.of() : JavaModule.read(files, check, true);
+        return JavaModule.read(files, check, JavaModule.Annotations.MVC);
+    }
+
+    /**
+     * 在同一次模块解析中保留 MVC 证据并提取 OpenFeign 接口的直接注解坐标
+     */
+    public static Map<String, JavaProjection> readFeign(Map<String, ByteBuffer> files, Runnable check) {
+        return JavaModule.read(files, check, JavaModule.Annotations.FEIGN);
     }
 
     /**

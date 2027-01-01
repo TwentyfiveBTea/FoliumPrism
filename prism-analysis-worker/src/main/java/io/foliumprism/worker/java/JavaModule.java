@@ -35,18 +35,34 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  */
 final class JavaModule {
 
+    enum Annotations {
+
+        /**
+         * 仅解析 Java 语言事实
+         */
+        NONE,
+        /**
+         * 附加 MVC 注解
+         */
+        MVC,
+        /**
+         * 同时提取 MVC 和 Feign 注解
+         */
+        FEIGN
+    }
+
     private final Compiler compiler;
     private final Runnable check;
-    private final boolean mvc;
+    private final Annotations annotations;
     private final Map<String, CompilationUnitDeclaration> units = new LinkedHashMap<>();
 
-    private JavaModule(FileSystem platform, Runnable check, boolean mvc) {
+    private JavaModule(FileSystem platform, Runnable check, Annotations annotations) {
         this.check = check;
-        this.mvc = mvc;
+        this.annotations = annotations;
         CompilerOptions options = new CompilerOptions();
         options.complianceLevel = options.sourceLevel = options.targetJDK = ClassFileConstants.JDK21;
         options.enablePreviewFeatures = false;
-        if (mvc) {
+        if (annotations != Annotations.NONE) {
             // 保留相邻字符串字面量各自的原文位置，避免解析期折叠为单个区间
             options.parseLiteralExpressionsAsConstants = false;
         }
@@ -59,12 +75,15 @@ final class JavaModule {
         compiler.useSingleThread = true;
     }
 
-    static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check, boolean mvc) {
+    static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check, Annotations annotations) {
+        if (files.isEmpty()) {
+            return Map.of();
+        }
         check.run();
         String jrt = Path.of(System.getProperty("java.home"), "lib", "jrt-fs.jar").toString();
         FileSystem platform = new FileSystem(new String[]{jrt}, new String[0], UTF_8.name());
         try {
-            return new JavaModule(platform, check, mvc).resolve(files);
+            return new JavaModule(platform, check, annotations).resolve(files);
         } finally {
             platform.cleanup();
         }
@@ -116,7 +135,7 @@ final class JavaModule {
         });
         declarations.forEach((file, source) -> {
             check.run();
-            result.put(file, source.project(targets, check, mvc ? units.get(file) : null));
+            result.put(file, source.project(targets, check, units.get(file), annotations));
         });
         return Map.copyOf(result);
     }
