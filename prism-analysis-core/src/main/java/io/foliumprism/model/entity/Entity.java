@@ -23,6 +23,11 @@ import static io.foliumprism.model.entity.enums.EntityKind.*;
  */
 public final class Entity implements Fact {
 
+    /**
+     * 服务引用受限或无法还原时的占位，不作为实际服务名称
+     */
+    public static final String UNKNOWN_REFERENCE = "${***}";
+
     private static final Pattern NAME = Pattern.compile("[\\p{L}\\p{N}_$.-]+");
     private static final Pattern VARIABLE = Pattern.compile("\\{[\\p{L}\\p{N}_.-]+}");
     private static final Pattern LITERAL = Pattern.compile("[\\p{L}\\p{N}_.~%-]*");
@@ -116,11 +121,14 @@ public final class Entity implements Fact {
     }
 
     private static String reference(String value) {
+        if (UNKNOWN_REFERENCE.equals(value)) {
+            return value;
+        }
         if (value.startsWith("${") && value.endsWith("}")) {
             String key = value.substring(2, value.length() - 1);
             int colon = key.indexOf(':');
             String label = colon < 0 ? key : key.substring(0, colon);
-            return "${" + (DisclosurePolicy.sensitive(label) ? "***" : name(label)) + "}";
+            return DisclosurePolicy.sensitive(label) ? UNKNOWN_REFERENCE : "${" + name(label) + "}";
         }
         return name(value);
     }
@@ -135,7 +143,7 @@ public final class Entity implements Fact {
     /**
      * 保留内部空段和百分号编码原貌。拒绝网络路径、相对跳转和不在静态子集内的段
      */
-    static boolean permittedPath(String part) {
+    public static boolean permittedPath(String part) {
         if (part.startsWith("//") || INVALID_ESCAPE.matcher(part).find()) {
             return false;
         }
@@ -162,6 +170,18 @@ public final class Entity implements Fact {
 
     public String controllerId() {
         return attributes.get("controller_id");
+    }
+
+    public String nameRef() {
+        return attributes.get("name_ref");
+    }
+
+    public String contextKey() {
+        return attributes.get("context_key");
+    }
+
+    public String prefix() {
+        return attributes.get("prefix");
     }
 
     public String clientId() {

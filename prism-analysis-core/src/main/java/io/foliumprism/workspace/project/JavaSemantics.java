@@ -38,7 +38,13 @@ import static io.foliumprism.model.enums.RelationKind.JAVA_CALL;
  */
 final class JavaSemantics {
 
-    record Located(SemanticRecord record, SemanticRecord evidence) {}
+    record Located(SemanticRecord record, SemanticRecord evidence) {
+
+        String typeName() {
+            Symbol symbol = (Symbol) record.fact();
+            return symbol.owner().equals("<default>") ? symbol.name() : symbol.owner() + "." + symbol.name();
+        }
+    }
 
     private final Map<String, List<Located>> declarations = new HashMap<>();
     private final ModelVersion version;
