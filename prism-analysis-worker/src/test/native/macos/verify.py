@@ -131,6 +131,8 @@ def report_supervisor(trial):
         raise RuntimeError("缺少受限配置复核结果")
     if trial.stdout.splitlines().count("受限 Java 样例复核通过") != 1:
         raise RuntimeError("缺少受限 Java 复核结果")
+    if trial.stdout.splitlines().count("受限 MVC 样例复核通过") != 1:
+        raise RuntimeError("缺少受限 MVC 复核结果")
     print(trial.stdout, end="", flush=True)
 
 

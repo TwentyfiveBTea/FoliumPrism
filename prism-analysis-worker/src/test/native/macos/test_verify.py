@@ -75,12 +75,14 @@ class NativeTrialTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify.prepare_host(libraries, self.root / "invalid", "bad")
 
-    def test_supervisor_requires_config_and_java_and_never_forwards_synthetic_secrets(self):
+    def test_supervisor_requires_config_java_and_mvc_and_never_forwards_synthetic_secrets(self):
         config = "受限配置样例复核通过\n"
         java = "受限 Java 样例复核通过\n"
-        passed = config + java
+        mvc = "受限 MVC 样例复核通过\n"
+        passed = config + java + mvc
         with patch("builtins.print") as report:
-            for out, err in ((config, ""), (java, ""), (passed + java, ""),
+            for out, err in ((config + mvc, ""), (java + mvc, ""), (passed + java, ""),
+                             (config + java, ""), (passed + mvc, ""),
                              (passed + "synthetic_secret", ""), (passed, "synthetic_source_first")):
                 with self.assertRaises(RuntimeError):
                     verify.report_supervisor(subprocess.CompletedProcess([], 0, out, err))

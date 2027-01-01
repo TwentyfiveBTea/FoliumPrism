@@ -20,6 +20,9 @@ import io.foliumprism.identity.CanonicalJson;
 import io.foliumprism.model.Configuration;
 import io.foliumprism.model.SemanticRecord;
 import io.foliumprism.model.SourceFile;
+import io.foliumprism.model.entity.Entity;
+import io.foliumprism.model.entity.HttpMethods;
+import io.foliumprism.model.entity.enums.EntityKind;
 import io.foliumprism.model.enums.RecordType;
 import io.foliumprism.model.evidence.SourceEvidence;
 import io.foliumprism.model.evidence.enums.EvidenceOrigin;
@@ -38,6 +41,7 @@ import io.foliumprism.workspace.enums.ProjectionState;
 import io.foliumprism.workspace.input.InputManifest;
 import io.foliumprism.workspace.input.SourceText.Range;
 import io.foliumprism.workspace.policy.DiscoveryPolicy;
+import io.foliumprism.workspace.project.EndpointCatalog.Constraint;
 import io.foliumprism.workspace.project.ProjectIndex;
 
 import java.io.IOException;
@@ -53,6 +57,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static io.foliumprism.model.enums.RelationKind.CONTAINS;
+import static io.foliumprism.model.enums.RelationKind.HANDLED_BY;
 import static io.foliumprism.model.enums.RelationKind.JAVA_CALL;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
@@ -167,8 +172,75 @@ public final class WorkerTrial {
             }
             System.out.println("受限配置样例复核通过");
             verifyJava(tasks, baseline.graph());
+            System.out.println("受限 Java 样例复核通过");
+            verifyMvc(tasks, baseline, bound.id());
         }
-        System.out.println("受限 Java 样例复核通过");
+        System.out.println("受限 MVC 样例复核通过");
+    }
+
+    /**
+     * 独立于远程调用判定核对商品服务的目录，包括无客户端引用的处理方法
+     */
+    private static void verifyMvc(TaskCoordinator tasks, ProjectIndex baseline, String service) throws Exception {
+        List<String> product = List.of("products", "{}");
+        HttpMethods get = HttpMethods.of("GET");
+        HttpMethods post = HttpMethods.of("POST");
+        if (baseline.graph().count(RecordType.ENTITY) != 5 || baseline.endpoints().list(service).size() != 3
+                || baseline.graph().diagnosticCounts().containsKey(TaskCode.BINDING_CONFLICT)) {
+            throw new AssertionError("F01 控制器、端点或冲突计数不符");
+        }
+        handler(baseline, service, get, product, "read", 419, 440);
+        handler(baseline, service, post, product, "update", 514, 536);
+        handler(baseline, service, get, List.of("about"), "about", 196, 217);
+        ProjectIndex conflict = analyze(tasks, "F05");
+        if (conflict.endpoints().list(service).size() != 4
+                || conflict.endpoints().find(service, get, product).size() != 2
+                || conflict.graph().diagnosticCounts().getOrDefault(TaskCode.BINDING_CONFLICT, 0) != 2) {
+            throw new AssertionError("F05 未独立保留两个冲突处理方法");
+        }
+        ProjectIndex header = analyze(tasks, "F09");
+        if (header.endpoints().find(service, get, product, new Constraint("HEADER.X-Mode", "=", "detail")).size() != 1
+                || !header.endpoints().find(service, get, product, new Constraint("HEADER.X-Mode", "=", "other")).isEmpty()) {
+            throw new AssertionError("F09 请求头条件不符");
+        }
+        ProjectIndex explicit = analyze(tasks, "F10");
+        ProjectIndex any = analyze(tasks, "F10-any");
+        ProjectIndex other = analyze(tasks, "F10-other");
+        if (explicit.endpoints().find(service, get, product).size() != 1
+                || any.endpoints().find(service, HttpMethods.any(), product).size() != 1
+                || !any.endpoints().find(service, get, product).isEmpty()
+                || !other.endpoints().find(service, get, product).isEmpty()
+                || other.endpoints().find(service, get, List.of("other", "{}")).size() != 1) {
+            throw new AssertionError("F10 方法集合或完整路径不符");
+        }
+        ProjectIndex local = analyze(tasks, "F11");
+        if (!local.endpoints().find(service, get, List.of("about")).isEmpty()
+                || local.endpoints().find(service, get, product).size() != 1) {
+            throw new AssertionError("F11 同名注解干扰了映射识别");
+        }
+    }
+
+    private static void handler(ProjectIndex index, String service, HttpMethods methods, List<String> segments,
+                                String method, int start, int end) {
+        SemanticGraph graph = index.graph();
+        List<SemanticRecord> routes = index.endpoints().find(service, methods, segments);
+        SemanticRecord row = routes.getFirst();
+        Entity endpoint = (Entity) row.fact();
+        List<Relation> edges = graph.outgoing(row.id(), HANDLED_BY);
+        if (routes.size() != 1 || endpoint.uncertain() || edges.size() != 1
+                || ((Entity) graph.get(endpoint.controllerId()).fact()).kind() != EntityKind.CONTROLLER
+                || !endpoint.ownerId().equals(edges.getFirst().toId())
+                || !graph.incoming(endpoint.ownerId(), HANDLED_BY).equals(edges)
+                || !((Symbol) graph.get(endpoint.ownerId()).fact()).name().equals(method)) {
+            throw new AssertionError("端点的声明归属或双向处理关系不符");
+        }
+        List<Range> sources = graph.sources(row.id()).stream().map(item -> ((SourceEvidence) item.fact()).range()).toList();
+        if (sources.stream().noneMatch(range -> range.startUtf16() == start && range.endUtf16() == end)
+                || sources.stream().noneMatch(range -> method.equals("about")
+                ? range.startUtf16() == 136 && range.endUtf16() == 160
+                : range.startUtf16() == 353 && range.endUtf16() == 381)) {
+            throw new AssertionError("控制器和处理方法未保留原始注解位置");
+        }
     }
 
     /**
