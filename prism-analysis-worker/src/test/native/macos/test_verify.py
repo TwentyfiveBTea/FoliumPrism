@@ -79,10 +79,12 @@ class NativeTrialTest(unittest.TestCase):
         config = "受限配置样例复核通过\n"
         java = "受限 Java 样例复核通过\n"
         mvc = "受限 MVC 样例复核通过\n"
-        passed = config + java + mvc
+        feign = "受限 Feign 样例复核通过\n"
+        passed = config + java + mvc + feign
         with patch("builtins.print") as report:
-            for out, err in ((config + mvc, ""), (java + mvc, ""), (passed + java, ""),
-                             (config + java, ""), (passed + mvc, ""),
+            for out, err in ((config + mvc + feign, ""), (java + mvc + feign, ""), (passed + java, ""),
+                             (config + java + feign, ""), (passed + mvc, ""), (config + java + mvc, ""),
+                             (passed + feign, ""),
                              (passed + "synthetic_secret", ""), (passed, "synthetic_source_first")):
                 with self.assertRaises(RuntimeError):
                     verify.report_supervisor(subprocess.CompletedProcess([], 0, out, err))
@@ -93,6 +95,25 @@ class NativeTrialTest(unittest.TestCase):
                 verify.report_supervisor(subprocess.CompletedProcess([], 1, passed, "private path (WorkerTrial.java:51)"))
             self.assertIn("51", str(report.call_args))
             self.assertNotIn("private path", str(report.call_args))
+
+    def test_rejects_wrong_unique_incomplete_set_wrong_reason_and_missing_source_range(self):
+        row = dict(id="F02", selection=["orders", "products"], state="CANDIDATE", targets=["A", "B"],
+                   excluded={"P": "METHOD"}, reason="UNKNOWN_HEADER", calls=2)
+        sample = ["orders", "ProductClient.java", 7, 287, 307]
+        actual = dict(row, evidence=[sample])
+        with patch("builtins.print") as report:
+            self.check_invalid_samples(row, sample, actual)
+            verify.assess({"F02": row}, {"F02": [sample]}, [actual])
+            self.assertIn("不可计算", str(report.call_args))
+
+    def check_invalid_samples(self, row, sample, actual):
+        for delta in (dict(state="RESOLVED"), dict(targets=["A"]), dict(reason="OTHER"), dict(calls=1),
+                      dict(excluded={}), dict(evidence=[]), dict(evidence=[sample[:-1] + [308]])):
+            with self.assertRaises(RuntimeError):
+                verify.assess({"F02": row}, {"F02": [sample]}, [dict(actual, **delta)])
+        for rows in ([], [actual, actual]):
+            with self.assertRaises(RuntimeError):
+                verify.assess({"F02": row}, {}, rows)
 
     def test_reuse_existing_container_only_creates_a_private_ephemeral_subdirectory(self):
         container = self.root / "Container"

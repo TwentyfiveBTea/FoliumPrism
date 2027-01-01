@@ -38,6 +38,8 @@ import io.foliumprism.workspace.access.OutputPlan;
 import io.foliumprism.workspace.access.WorkspaceRegistry;
 import io.foliumprism.workspace.configuration.WorkspaceRequest;
 import io.foliumprism.workspace.enums.ProjectionState;
+import io.foliumprism.workspace.enums.WorkspaceRejectionReason;
+import io.foliumprism.workspace.exception.WorkspaceException;
 import io.foliumprism.workspace.input.InputManifest;
 import io.foliumprism.workspace.input.SourceText.Range;
 import io.foliumprism.workspace.policy.DiscoveryPolicy;
@@ -51,6 +53,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -174,8 +177,30 @@ public final class WorkerTrial {
             verifyJava(tasks, baseline.graph());
             System.out.println("受限 Java 样例复核通过");
             verifyMvc(tasks, baseline, bound.id());
+            System.out.println("受限 MVC 样例复核通过");
+            for (String scenario : List.of("F02", "F03", "F04", "F04-default", "F06", "F06-other", "F07",
+                    "F08", "F08-unknown", "F09-unknown")) {
+                analyze(tasks, scenario);
+            }
+            try {
+                analyze(tasks, "F12-conflict");
+                throw new AssertionError("冲突绑定未拒绝");
+            } catch (WorkspaceException error) {
+                if (error.reason() != WorkspaceRejectionReason.INVALID_INPUT) {
+                    throw error;
+                }
+                FeignTrial.emit(Map.of("id", "F12-conflict", "state", error.reason().name()));
+            }
+            FeignTrial.verifyMethods(analyze(tasks, "methods").graph());
+            for (int run = 0; run < 3; run++) {
+                SemanticGraph replay = analyze(tasks, "F15").graph();
+                FeignTrial.sameGraph(baseline.graph(), replay);
+                if (run == 0) {
+                    FeignTrial.result("F15", replay);
+                }
+            }
         }
-        System.out.println("受限 MVC 样例复核通过");
+        System.out.println("受限 Feign 样例复核通过");
     }
 
     /**
@@ -185,7 +210,7 @@ public final class WorkerTrial {
         List<String> product = List.of("products", "{}");
         HttpMethods get = HttpMethods.of("GET");
         HttpMethods post = HttpMethods.of("POST");
-        if (baseline.graph().count(RecordType.ENTITY) != 5 || baseline.endpoints().list(service).size() != 3
+        if (baseline.graph().count(RecordType.ENTITY) != 7 || baseline.endpoints().list(service).size() != 3
                 || baseline.graph().diagnosticCounts().containsKey(TaskCode.BINDING_CONFLICT)) {
             throw new AssertionError("F01 控制器、端点或冲突计数不符");
         }
@@ -195,7 +220,7 @@ public final class WorkerTrial {
         ProjectIndex conflict = analyze(tasks, "F05");
         if (conflict.endpoints().list(service).size() != 4
                 || conflict.endpoints().find(service, get, product).size() != 2
-                || conflict.graph().diagnosticCounts().getOrDefault(TaskCode.BINDING_CONFLICT, 0) != 2) {
+                || conflict.graph().diagnosticCounts().getOrDefault(TaskCode.BINDING_CONFLICT, 0) != 3) {
             throw new AssertionError("F05 未独立保留两个冲突处理方法");
         }
         ProjectIndex header = analyze(tasks, "F09");
@@ -307,7 +332,8 @@ public final class WorkerTrial {
     }
 
     private static Range javaRange(SemanticGraph graph, String owner, String type) {
-        SourceEvidence source = (SourceEvidence) graph.evidenceFor(owner).getFirst().fact();
+        // 方法现在还拥有映射证据，直接依据才是 Java 声明或调用点本身
+        SourceEvidence source = (SourceEvidence) graph.get(graph.get(owner).basis().evidence().getFirst()).fact();
         SourceFile file = (SourceFile) graph.get(source.fileId()).fact();
         if (source.origin() != EvidenceOrigin.SOURCE
                 || !file.path().equals("src/main/java/sample/order/" + type + ".java")) {
@@ -336,15 +362,22 @@ public final class WorkerTrial {
         Path base = Files.createTempDirectory("corpus-").toRealPath();
         boolean restricted = scenario.equals("S03-default");
         boolean reference = scenario.equals("F04-config");
-        List<String> selected = E01Corpus.prepare(base, restricted || reference ? "F01-auto" : scenario);
+        String fixtureId = scenario.equals("methods") ? "F01" : scenario;
+        List<String> selected = E01Corpus.prepare(base, restricted || reference ? "F01-auto" : fixtureId);
         Path fixture = base.resolve("fixture");
         Path products = fixture.resolve("Product Service");
+        if (scenario.equals("methods")) {
+            FeignTrial.addMethods(fixture.resolve("Order Service/src/main/java/sample/order/ProductClient.java"),
+                    products.resolve("src/main/java/sample/product/ProductController.java"));
+        }
         if (restricted || reference) {
             Files.writeString(products.resolve("src/main/resources/application.properties"),
                     restricted ? PRIVATE_CONFIG : "spring.application.name=${catalog.name}\r\n");
         }
         Path descriptor = fixture.resolve("config/workspace.yaml");
-        Set<Path> roots = Set.of(fixture.resolve("Order Service"), products);
+        Set<Path> roots = selected.contains("catalog")
+                ? Set.of(fixture.resolve("Order Service"), products, fixture.resolve("Catalog Service"))
+                : Set.of(fixture.resolve("Order Service"), products);
         Path state = privateDirectory(base, "state");
         Path scratch = privateDirectory(base, "scratch");
         AnalysisRequest request = new AnalysisRequest(UUID.randomUUID(), UUID.randomUUID(), TaskBudget.defaults());
@@ -361,7 +394,7 @@ public final class WorkerTrial {
             throw new AssertionError(scenario + " 任务状态异常 " + receipt.state() + " / " + receipt.reason());
         }
         ProjectIndex index = tasks.projectResult(workspace, task.id()).orElseThrow();
-        if (restricted) {
+        if (restricted || scenario.equals("F04-default") || scenario.startsWith("F08")) {
             InputManifest manifest = tasks.inputResult(workspace, task.id()).orElseThrow();
             StringBuilder visible = new StringBuilder(new String(manifest.bytes(), UTF_8)).append(receipt);
             for (RecordType type : RecordType.values()) {
@@ -370,10 +403,14 @@ public final class WorkerTrial {
                 }
             }
             if (visible.indexOf("synthetic_") >= 0 || visible.indexOf("catalog.password") >= 0
+                    || visible.indexOf("catalog.invalid") >= 0
                     || visible.indexOf(CanonicalJson.raw(UTF_8.encode(PRIVATE_CONFIG))) >= 0
                     || visible.indexOf(CanonicalJson.raw(UTF_8.encode("synthetic_secret"))) >= 0) {
                 throw new AssertionError("配置原文或敏感摘要进入交付结果");
             }
+        }
+        if (scenario.startsWith("F") && !reference && !scenario.equals("F15")) {
+            FeignTrial.result(scenario, index.graph());
         }
         return index;
     }

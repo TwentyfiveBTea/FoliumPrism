@@ -1,6 +1,7 @@
 """默认验证本机单用户场景。--controls-only 仅运行普通对照，--with-aliases 另验本机测试别名。"""
 
 import fcntl
+import json
 import os
 import platform
 import plistlib
@@ -110,12 +111,82 @@ def check_supervisor(location, worker, probe):
         shutil.copytree(core / "resources" / inputs, Path(classes) / inputs)
         subprocess.run([jdk / "bin/javac", "-encoding", "UTF-8", "-proc:none", "-cp", host / "*",
                         "-d", classes, sources / "application/task/ControlledSource.java",
-                        sources / "corpus/E01Corpus.java", tests / "WorkerTrial.java"], check=True)
+                        sources / "corpus/E01Corpus.java", tests / "WorkerTrial.java", tests / "FeignTrial.java"], check=True)
         # 多组双仓任务逐个重新验签、启动与回收，外层等待不改变单任务和进程预算
         trial = subprocess.run([jdk / "bin/java", "-Djava.io.tmpdir=" + classes, "-cp", classes + ":" + str(host / "*"),
                                 "io.foliumprism.execution.platform.macos.WorkerTrial", *worker, *probe],
-                               timeout=180, capture_output=True, text=True)
+                               timeout=360, capture_output=True, text=True)
         report_supervisor(trial)
+        expected = core / "resources" / inputs.parent / "expected"
+        cases = [json.loads(line) for line in (expected / "cases.jsonl").read_text(encoding="utf-8").splitlines()]
+        answers = {row["id"]: row for row in cases if row["id"].startswith("F")}
+        evidence = [json.loads(line) for line in (expected / "evidence.jsonl").read_text(encoding="utf-8").splitlines()]
+        roles = {"C1": "C", "C2": "C", "prefix": "controller"}
+        ranges = [[roles.get(row["id"], row["id"]), row["repo_key"], row["path"], row["line"],
+                   row["start_utf16"], row["end_utf16"]] for row in evidence]
+        if len(answers) != 28 or len(ranges) != 12:
+            raise RuntimeError("冻结答案不全")
+        assess(answers, {"F01": ranges}, [json.loads(line[4:]) for line in trial.stdout.splitlines()
+                                          if line.startswith("E01 ")])
+
+
+def assess(answers, ranges, rows):
+    """变体特有的附加要求由宿主核实，此处按服务或 HTTP 判定键计分。"""
+    reasons = {key: "BINDING" for key in ("EXPLICIT_GET", "ANY", "IGNORE_FAKE_ANNOTATION", "UNVERIFIED_JAVA_CALL",
+                                          "SHIFTED_EVIDENCE", "ORDER_INDEPENDENT")}
+    reasons.update(YAML_NAME="APPLICATION_NAME", DUPLICATE_KEY="UNKNOWN_SERVICE", COMPLEX_OVERLAY="UNKNOWN_SERVICE",
+                   REDACT_DEFAULT="MISSING_CONFIG")
+    actual = {row["id"]: row for row in rows}
+    if len(actual) != len(rows) or answers.keys() != actual.keys():
+        raise RuntimeError("受限样例有重复、遗漏或额外结果")
+    failures = []
+    confirmed, required, correct = set(), set(), set()
+    candidates = matched = unresolved = conflicts = 0
+    wrong_states = missing = misplaced = exclusions = calls = 0
+    for key, answer in answers.items():
+        result = actual[key]
+        if answer["state"] == "INVALID_INPUT":
+            if result != {"id": key, "state": "INVALID_INPUT"}:
+                failures.append((key, "input"))
+            continue
+        target = dict(answer, selection=sorted(answer["selection"]), reason=reasons.get(answer["reason"], answer["reason"]))
+        invalid = [k for k in target if result.get(k) != target[k]]
+        wrong_states += "state" in invalid
+        exclusions += "excluded" not in invalid
+        calls += "calls" not in invalid
+        observed = result.get("evidence", [])
+        for item in ranges.get(key, []):
+            if item not in observed:
+                if any(location[:3] == item[:3] for location in observed):
+                    misplaced += 1
+                else:
+                    missing += 1
+                invalid.append("evidence")
+        if invalid:
+            failures.append((key, invalid))
+        if target["state"] == "RESOLVED":
+            required.update((key, label) for label in target["targets"])
+        if result.get("state") == "RESOLVED":
+            confirmed.update((key, label) for label in result["targets"])
+            if not invalid:
+                correct.update((key, label) for label in result["targets"])
+        if target["state"] == "CANDIDATE":
+            candidates += 1
+            matched += result.get("state") == "CANDIDATE" and result.get("targets") == target["targets"]
+        unresolved += result.get("state") == "UNRESOLVED"
+        conflicts += result.get("state") == "CONFLICT"
+    def ratio(count, total):
+        return f"{count}/{total}" if total else "不可计算"
+
+    valid = sum(row["state"] != "INVALID_INPUT" for row in answers.values())
+    print(f"E01 覆盖 {len(actual)}/{len(answers)}，确认精确率 {ratio(len(correct), len(confirmed))}，"
+          f"召回率 {ratio(len(correct), len(required))}，候选集合 {ratio(matched, candidates)}，"
+          f"误报 {len(confirmed - correct)}，漏报 {len(required - correct)}，未解 {unresolved}，冲突 {conflicts}，"
+          f"状态差异 {wrong_states}，排除 {ratio(exclusions, valid)}，调用点数 {ratio(calls, valid)}，"
+          f"基准区间 {sum(map(len, ranges.values()))}，错误区间 {misplaced}，缺证据 {missing}", flush=True)
+    if failures:
+        print("受限样例不符", failures, flush=True)
+        raise RuntimeError("受限样例不符")
 
 
 def report_supervisor(trial):
@@ -124,8 +195,9 @@ def report_supervisor(trial):
         raise RuntimeError("宿主输出含有虚构敏感值")
     if trial.returncode:
         # 仅传递测试宿主的失败位置，不回显含本地路径或异常原文的错误流
-        print("受限联验宿主退出码", trial.returncode, "WorkerTrial.java 行号",
-              re.findall(r"\(WorkerTrial\.java:(\d+)\)", trial.stderr), flush=True)
+        print("受限联验宿主退出码", trial.returncode, "测试宿主行号",
+              re.findall(r"\((WorkerTrial|FeignTrial)\.java:(\d+)\)", trial.stderr),
+              "已返回", sum(line.startswith("E01 ") for line in trial.stdout.splitlines()), flush=True)
     trial.check_returncode()
     if trial.stdout.splitlines().count("受限配置样例复核通过") != 1:
         raise RuntimeError("缺少受限配置复核结果")
@@ -133,7 +205,9 @@ def report_supervisor(trial):
         raise RuntimeError("缺少受限 Java 复核结果")
     if trial.stdout.splitlines().count("受限 MVC 样例复核通过") != 1:
         raise RuntimeError("缺少受限 MVC 复核结果")
-    print(trial.stdout, end="", flush=True)
+    if trial.stdout.splitlines().count("受限 Feign 样例复核通过") != 1:
+        raise RuntimeError("缺少受限 Feign 复核结果")
+    print(*(line for line in trial.stdout.splitlines() if not line.startswith("E01 ")), sep="\n", flush=True)
 
 
 @contextmanager
