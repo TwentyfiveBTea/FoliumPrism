@@ -200,6 +200,9 @@ public final class MvcMapping {
         switch (method.annotation()) {
             case "GetMapping" -> values.add("GET");
             case "PostMapping" -> values.add("POST");
+            case "PutMapping" -> values.add("PUT");
+            case "DeleteMapping" -> values.add("DELETE");
+            case "PatchMapping" -> values.add("PATCH");
             case "RequestMapping" -> {}
             default -> throw new IllegalArgumentException("不支持的请求映射");
         }

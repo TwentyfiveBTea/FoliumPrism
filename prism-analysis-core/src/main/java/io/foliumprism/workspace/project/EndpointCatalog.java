@@ -12,9 +12,11 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import static io.foliumprism.api.task.enums.TaskCode.BINDING_CONFLICT;
 import static io.foliumprism.api.task.enums.TaskStage.RESOLVE;
@@ -33,6 +35,8 @@ public final class EndpointCatalog {
 
     private final Map<String, List<SemanticRecord>> services = new HashMap<>();
     private final Map<Route, List<SemanticRecord>> routes = new HashMap<>();
+    private final Map<List<String>, List<Route>> paths = new HashMap<>();
+    private final Set<String> conflicts = new HashSet<>();
 
     EndpointCatalog(List<SemanticRecord> endpoints, Runnable check, Consumer<SemanticRecord> add) {
         for (SemanticRecord record : endpoints.stream().sorted(Comparator.comparing(SemanticRecord::id)).toList()) {
@@ -45,6 +49,9 @@ public final class EndpointCatalog {
         services.replaceAll((key, values) -> List.copyOf(values));
         routes.replaceAll((key, values) -> {
             check.run();
+            if (!key.segments().isEmpty()) {
+                paths.computeIfAbsent(key.segments(), ignored -> new ArrayList<>()).add(key);
+            }
             if (values.size() > 1) {
                 conflicts(values, check, add);
             }
@@ -56,13 +63,13 @@ public final class EndpointCatalog {
      * 条件顺序和证据位置不改变静态约束。只有已知条件完全一致且存在不同处理方法时才报冲突
      * 每项引用自身与另一处理方法，避免多个重复声明产生两两组合的依赖
      */
-    private static void conflicts(List<SemanticRecord> route, Runnable check, Consumer<SemanticRecord> add) {
+    private void conflicts(List<SemanticRecord> route, Runnable check, Consumer<SemanticRecord> add) {
         Map<Set<Constraint>, List<SemanticRecord>> groups = new HashMap<>();
         for (SemanticRecord record : route) {
             check.run();
             Entity endpoint = (Entity) record.fact();
             if (!endpoint.uncertain()) {
-                groups.computeIfAbsent(constraints(endpoint), ignored -> new ArrayList<>()).add(record);
+                groups.computeIfAbsent(constraints(endpoint, true), ignored -> new ArrayList<>()).add(record);
             }
         }
         for (List<SemanticRecord> group : groups.values()) {
@@ -73,6 +80,7 @@ public final class EndpointCatalog {
             if (other != null) {
                 for (SemanticRecord item : group) {
                     check.run();
+                    conflicts.add(item.id());
                     SemanticRecord peer = ((Entity) item.fact()).ownerId().equals(owner) ? other : first;
                     Basis basis = Basis.derive("mvc.mapping.conflict", "1", List.of(), List.of(item, peer));
                     add.accept(item.version().record(new ModelDiagnostic(item.id(), BINDING_CONFLICT, RESOLVE, 0), basis));
@@ -81,11 +89,39 @@ public final class EndpointCatalog {
         }
     }
 
-    private static Set<Constraint> constraints(Entity endpoint) {
+    boolean conflicting(String endpointId) {
+        return conflicts.contains(endpointId);
+    }
+
+    /**
+     * 仅用于解释其他服务中的同路径声明，未知路径不能据此加入比较
+     * 按服务和方法集合筛选整组，避免逐项读取不相关的映射和限制
+     */
+    void samePath(List<String> segments, Set<String> serviceIds, Predicate<HttpMethods> methods,
+                  Consumer<SemanticRecord> accept) {
+        for (Route route : paths.getOrDefault(segments, List.of())) {
+            if (serviceIds.contains(route.serviceId()) && methods.test(route.methods())) {
+                routes.get(route).forEach(accept);
+            }
+        }
+    }
+
+    private static Set<Constraint> constraints(Entity endpoint, boolean forConflict) {
         Set<Constraint> constraints = new HashSet<>();
         for (Condition condition : endpoint.conditions()) {
             if (condition.known()) {
-                constraints.add(new Constraint(condition.dimension(), condition.operator(), condition.value()));
+                String key = condition.dimension();
+                String value = condition.value();
+                // 分组按 HTTP 比较规则，目录检索和原始证据仍保留声明拼写
+                if (forConflict && key.startsWith("HEADER.")) {
+                    key = key.toUpperCase(Locale.ROOT);
+                    if (condition.operator().equals("PRESENT") || condition.operator().equals("ABSENT")) {
+                        value = value.toUpperCase(Locale.ROOT);
+                    }
+                } else if (forConflict && (key.equals("CONSUMES") || key.equals("PRODUCES"))) {
+                    value = value.toLowerCase(Locale.ROOT);
+                }
+                constraints.add(new Constraint(key, condition.operator(), value));
             }
         }
         return constraints;
@@ -108,6 +144,6 @@ public final class EndpointCatalog {
             return group;
         }
         List<Constraint> filters = List.of(required);
-        return group.stream().filter(record -> constraints((Entity) record.fact()).containsAll(filters)).toList();
+        return group.stream().filter(record -> constraints((Entity) record.fact(), false).containsAll(filters)).toList();
     }
 }

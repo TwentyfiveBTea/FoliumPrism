@@ -40,6 +40,23 @@ class EndpointCatalogTest {
     }
 
     @Test
+    void duplicateMappingsUseCaseInsensitiveHeaderNamesAndMediaButPreserveValuesAndSources() {
+        Condition header = new Condition("HEADER.X-Mode", "=", "detail", true, "first");
+        Condition alias = new Condition("HEADER.x-mode", "=", "detail", true, "second");
+        Condition different = new Condition("HEADER.X-Mode", "=", "Detail", true, "third");
+        Condition media = new Condition("CONSUMES", "=", "application/json", true, "json");
+        Condition upper = new Condition("CONSUMES", "=", "Application/JSON", true, "upper");
+        SemanticRecord a = endpoint("a", "shop", GET, "/products/{sku}", header, media);
+        SemanticRecord b = endpoint("b", "shop", GET, "/products/{id}", alias, upper);
+        SemanticRecord c = endpoint("c", "shop", GET, "/products/{id}", different, media);
+        EndpointCatalog catalog = new EndpointCatalog(List.of(a, b, c), () -> {}, ignored -> {});
+        assertTrue(catalog.conflicting(a.id()));
+        assertTrue(catalog.conflicting(b.id()));
+        assertFalse(catalog.conflicting(c.id()));
+        assertTrue(((Entity) b.fact()).conditions().containsAll(List.of(alias, upper)));
+    }
+
+    @Test
     void equivalentConditionsFromDistinctHandlersConflictWithoutHidingUncertainEntries() {
         Condition detail = new Condition("HEADER.X-Mode", "=", "detail", true, "first");
         Condition duplicate = new Condition("HEADER.X-Mode", "=", "detail", true, "second");
