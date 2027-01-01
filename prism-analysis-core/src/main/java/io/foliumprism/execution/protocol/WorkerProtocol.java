@@ -44,6 +44,8 @@ public final class WorkerProtocol {
     public static final int VERSION = 1;
     private static final Pattern FILE = Pattern.compile("file_[0-9a-f]{64}");
     private static final Pattern MODULE = Pattern.compile("module_[0-9a-f]{64}");
+    private static final Set<String> EXTENDED_ANNOTATIONS = Set.of(
+            "FeignClient", "PutMapping", "DeleteMapping", "PatchMapping");
     private static final Set<String> KINDS = Set.of("JAVA", "YAML", "PROPERTIES");
 
     // 字段、位置与集合项的保留开销，公开字符串另按 UTF-16 上界计费
@@ -104,6 +106,13 @@ public final class WorkerProtocol {
             return new Module(task, moduleId, slots, WorkerCapability.MVC_V1);
         }
 
+        /**
+         * 交付同一模块的服务端与客户端声明，旧能力不能接收 Feign 记录
+         */
+        public static Module feign(UUID task, String moduleId, List<Slot> slots) {
+            return new Module(task, moduleId, slots, WorkerCapability.FEIGN_V1);
+        }
+
         public Module(UUID task, String moduleId, List<Slot> slots, boolean extractConfig, boolean extractJava) {
             this(task, moduleId, slots, extractJava ? WorkerCapability.PROJECT_V1
                     : extractConfig ? WorkerCapability.CONFIG_V1 : WorkerCapability.VERIFY_INPUT);
@@ -117,7 +126,8 @@ public final class WorkerProtocol {
         }
 
         public boolean extractJava() {
-            return capability == WorkerCapability.MVC_V1 || capability == WorkerCapability.PROJECT_V1;
+            return capability == WorkerCapability.FEIGN_V1 || capability == WorkerCapability.MVC_V1
+                    || capability == WorkerCapability.PROJECT_V1;
         }
 
         public static Module project(UUID task, String moduleId, List<Slot> slots) {
@@ -303,7 +313,8 @@ public final class WorkerProtocol {
         for (Slot slot : slots) {
             index++;
             Map<?, ?> frame = receive();
-            boolean mvc = capability == WorkerCapability.MVC_V1;
+            boolean feign = capability == WorkerCapability.FEIGN_V1;
+            boolean mvc = feign || capability == WorkerCapability.MVC_V1;
             boolean java = (mvc || capability == WorkerCapability.PROJECT_V1) && "JAVA".equals(slot.kind);
             boolean config = capability != WorkerCapability.VERIFY_INPUT && !"JAVA".equals(slot.kind);
             if ("PROBLEM".equals(frame.get("type"))) {
@@ -333,6 +344,10 @@ public final class WorkerProtocol {
                     long bytes = JAVA_RECORD_OVERHEAD_BYTES
                             + JAVA_RETAINED_BYTES_PER_FRAME_BYTE * CanonicalJson.bytes(frame).length;
                     if ("MVC_ANNOTATION".equals(frame.get("code"))) {
+                        if (!feign && frame.get("annotation") instanceof String name
+                                && EXTENDED_ANNOTATIONS.contains(name)) {
+                            throw new IOException();
+                        }
                         bytes += MvcReceipt.retainedBytes(frame);
                     }
                     withinBudget(budget.fits(MEMORY_BYTES, retained, bytes) && reserve.test(bytes));

@@ -8,6 +8,7 @@ import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
 import io.foliumprism.identity.CanonicalJson;
 import io.foliumprism.workspace.input.FileFingerprint;
+import io.foliumprism.workspace.input.JavaFacts.Attribute;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -309,27 +310,81 @@ class WorkerProtocolTest {
                 () -> mvc(UnaryOperator.identity(), tight)).code());
     }
 
+    @Test
+    void verifiesFeignCapabilityAndReceivesOnlySafeLogicalFields() throws IOException {
+        String client = "@org.springframework.cloud.openfeign.FeignClient";
+        String mapping = client + "(name=\"products\", url=\"https://user:private@invalid.test\", contextId=\"lookup\")";
+        List<?> attributes = List.of(field(mapping, "name"), field(mapping, "url"), field(mapping, "contextId"));
+        WorkerProtocol.Delivery result = annotated(true, mapping, "interface", attributes,
+                UnaryOperator.identity(), TaskBudget.defaults());
+        List<Attribute> values = result.javaFacts().get(FILE).annotations().getFirst().attributes();
+        assertEquals("products", values.getFirst().value());
+        assertTrue(values.get(1).restricted());
+        assertNull(values.get(1).value());
+        assertEquals("lookup", values.getLast().value());
+        assertFalse(result.toString().contains("private"));
+        assertThrows(IOException.class, () -> annotated(false, mapping, "interface", attributes,
+                UnaryOperator.identity(), TaskBudget.defaults()));
+        assertThrows(IOException.class, () -> annotated(true, mapping, "class", attributes,
+                UnaryOperator.identity(), TaskBudget.defaults()));
+        assertThrows(IOException.class, () -> annotated(true, mapping, "interface", attributes.subList(0, 1),
+                UnaryOperator.identity(), TaskBudget.defaults()));
+        assertThrows(IOException.class, () -> annotated(true, mapping, "interface", attributes,
+                line -> line.replace("\"url\"", "\"path\""), TaskBudget.defaults()));
+    }
+
+    @Test
+    void separatesUnresolvedAddressFromDirectAddressAndRedactsPlaceholderDefaults() throws IOException {
+        String mapping = "@org.springframework.cloud.openfeign.FeignClient(value=\"${catalog.name:private}\","
+                + " url=\"${catalog.url}\", path=\"/products\")";
+        List<?> attributes = List.of(field(mapping, "value"), field(mapping, "url"), field(mapping, "path"));
+        WorkerProtocol.Delivery result = annotated(true, mapping, "interface", attributes,
+                UnaryOperator.identity(), TaskBudget.defaults());
+        List<Attribute> values = result.javaFacts().get(FILE).annotations().getFirst().attributes();
+        assertEquals("${catalog.name}", values.getFirst().value());
+        assertFalse(values.get(1).restricted());
+        assertNull(values.get(1).value());
+        assertEquals("/products", values.getLast().value());
+        String sensitive = "@org.springframework.cloud.openfeign.FeignClient(name=\"${catalog.password:private}\")";
+        Attribute hidden = annotated(true, sensitive, "interface", List.of(field(sensitive, "name")),
+                UnaryOperator.identity(), TaskBudget.defaults()).javaFacts().get(FILE)
+                .annotations().getFirst().attributes().getFirst();
+        assertNull(hidden.value());
+        assertTrue(hidden.restricted());
+    }
+
+    private List<?> field(String annotation, String key) {
+        int start = annotation.indexOf('"', annotation.indexOf(key + "="));
+        int end = annotation.indexOf('"', start + 1) + 1;
+        return List.of(key, start, end, "STRING", List.of(List.of(start, end)));
+    }
+
     private WorkerProtocol.Delivery mvc(UnaryOperator<String> change, TaskBudget budget) throws IOException {
-        String annotation = "@org.springframework.stereotype.Controller";
-        String source = annotation + " class A {}";
+        return annotated(false, "@org.springframework.stereotype.Controller", "class", List.of(), change, budget);
+    }
+
+    private WorkerProtocol.Delivery annotated(boolean feign, String annotation, String kind, List<?> attributes,
+                                              UnaryOperator<String> change, TaskBudget budget) throws IOException {
+        String source = annotation + " " + kind + " A {}";
         ByteArrayOutputStream requests = new ByteArrayOutputStream();
-        Module module = Module.mvc(UUID.randomUUID(), MODULE, List.of(new Slot(FILE, "JAVA", UTF_8.encode(source))));
+        List<Slot> slots = List.of(new Slot(FILE, "JAVA", UTF_8.encode(source)));
+        Module module = feign ? Module.feign(UUID.randomUUID(), MODULE, slots) : Module.mvc(UUID.randomUUID(), MODULE, slots);
         InputStream input = new Peer(source, UnaryOperator.identity()) {
 
             @Override
             String responses() {
                 String hello = requests.toString(UTF_8);
                 String ready = Peer.response(hello, 1, "READY", Map.of("worker_protocol", 1,
-                        "capability", "MVC_V1", "java", Runtime.version().toString()));
-                int pos = source.indexOf('A');
+                        "capability", module.capability().name(), "java", Runtime.version().toString()));
+                int pos = source.lastIndexOf('A');
                 Map<String, Object> item = new TreeMap<>(Map.of("slot", 1, "file", FILE, "code", "JAVA_DECLARATION",
                         "name", "A", "kind", "TYPE", "binding", "VERIFIED", "signature", List.of(),
                         "owner", "<default>", "start", pos, "end", pos + 1));
                 item.put("evidence", List.of(pos, pos + 1));
                 String facts = change.apply(Peer.response(hello, 2, "FACT", item)
                         + Peer.response(hello, 3, "FACT", Map.of("slot", 1, "file", FILE, "code", "MVC_ANNOTATION",
-                        "declaration", 0, "annotation", "Controller", "start", 0, "end", annotation.length(),
-                        "source", List.of(), "attributes", List.of()))
+                        "declaration", 0, "annotation", annotation.contains("FeignClient") ? "FeignClient" : "Controller",
+                        "start", 0, "end", annotation.length(), "source", List.of(), "attributes", attributes))
                         + Peer.response(hello, 4, "FACT", Map.of("slot", 1, "file", FILE, "code", "JAVA_END",
                         "declarations", 1, "calls", 0, "annotations", 1, "diagnostics", List.of())));
                 return ready + facts + Peer.response(hello, 5, "PROGRESS", Map.of("completed", 1))

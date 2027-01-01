@@ -23,5 +23,10 @@ public enum WorkerCapability {
     /**
      * 在工程能力上增加直接 MVC 注解及来源
      */
-    MVC_V1
+    MVC_V1,
+
+    /**
+     * 同时交付配置、Java、服务端映射和直接 Feign 客户端声明
+     */
+    FEIGN_V1
 }
