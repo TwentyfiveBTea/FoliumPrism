@@ -48,6 +48,8 @@ public final class WorkerMain {
     private static final int MAX_FILES = 10_000;
     private static final int JAVA_BYTES = 2 * 1024 * 1024;
     private static final int CONFIG_BYTES = 256 * 1024;
+    static final Map<String, Integer> INPUT_LIMITS = Map.of("JAVA", JAVA_BYTES, "YAML", CONFIG_BYTES,
+            "PROPERTIES", CONFIG_BYTES);
     private static final int MAX_STRING_BYTES = 128 * 1024;
     private static final int CHUNK_BYTES = MAX_STRING_BYTES / 4 * 3;
     private static final JsonMapper JSON = JsonMapper.builder(JsonFactory.builder()
@@ -154,11 +156,7 @@ public final class WorkerMain {
         String kind = text(frame, "kind");
         String sha = text(frame, "sha256");
         int length = number(frame, "bytes");
-        int limit = switch (kind) {
-            case "JAVA" -> JAVA_BYTES;
-            case "YAML", "PROPERTIES" -> CONFIG_BYTES;
-            default -> throw new IOException();
-        };
+        int limit = INPUT_LIMITS.getOrDefault(kind, -1);
         require(file.matches("file_[0-9a-f]{64}") && length <= remaining && length <= limit);
         ByteBuffer buffer = ByteBuffer.allocate(length);
         while (true) {
