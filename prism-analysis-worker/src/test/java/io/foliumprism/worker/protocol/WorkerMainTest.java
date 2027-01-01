@@ -58,6 +58,40 @@ class WorkerMainTest {
     }
 
     @Test
+    void mvcFactsAreOptInAndCarryOrderedEvidenceWithoutSourceText() throws Exception {
+        String text = """
+                import org.springframework.web.bind.annotation.GetMapping;
+                @org.springframework.stereotype.Controller("privateBean") class Products {
+                    @GetMapping(value = "/private", headers = "Authorization=privateHeader")
+                    void load() { other(); }
+                    void other() {}
+                }
+                """;
+        String output = analyze("MVC_V1", "JAVA", text);
+        assertFalse(output.contains("private"));
+        List<String> lines = output.lines().toList();
+        assertTrue(lines.getFirst().contains("MVC_V1"));
+        assertTrue(lines.get(4).contains("JAVA_CALL"));
+        assertTrue(lines.get(5).contains("\"annotation\":\"Controller\",\"attributes\":[]"));
+        assertTrue(lines.get(5).contains("\"code\":\"MVC_ANNOTATION\",\"declaration\":0"));
+        assertTrue(lines.get(5).contains("\"source\":[]"));
+        assertTrue(lines.get(6).contains("\"source\":[0," + text.indexOf('\n') + "]"));
+        int start = text.indexOf("\"/private");
+        int end = start + "\"/private\"".length();
+        assertTrue(lines.get(6).contains("[\"value\"," + start + "," + end + ",\"STRING\",[[" + start + "," + end + "]]]"));
+        assertTrue(lines.get(7).contains("\"annotations\":2"));
+        assertTrue(lines.get(7).contains("JAVA_END"));
+        assertTrue(lines.getLast().contains("\"facts\":7"));
+        assertTrue(lines.getLast().contains(digest(String.join("\n", lines.subList(1, 8)) + "\n")));
+        String legacy = analyze("PROJECT_V1", "JAVA", text);
+        assertFalse(legacy.contains("MVC_ANNOTATION"));
+        assertFalse(legacy.contains("annotations"));
+        assertTrue(legacy.contains("\"facts\":5"));
+        assertTrue(analyze("MVC_V1", "JAVA", "class Order {}").contains("\"annotations\":0"));
+        assertTrue(analyze("MVC_V1", "PROPERTIES", "spring.application.name=orders").contains("CONFIG_FIELD"));
+    }
+
+    @Test
     void distinguishesMemoryExhaustionFromInvalidFramesWithoutDisclosingInput() {
         InputStream exhausted = new InputStream() {
 
@@ -184,9 +218,13 @@ class WorkerMainTest {
     }
 
     private static String configuration(String text) throws Exception {
+        return analyze("CONFIG_V1", "PROPERTIES", text);
+    }
+
+    private static String analyze(String capability, String kind, String text) throws Exception {
         byte[] bytes = text.getBytes(UTF_8);
-        String hello = HELLO.replace("VERIFY_INPUT", "CONFIG_V1").replace("13,", bytes.length + ",");
-        String input = INPUT.replace("JAVA", "PROPERTIES").replace("13,", bytes.length + ",")
+        String hello = HELLO.replace("VERIFY_INPUT", capability).replace("13,", bytes.length + ",");
+        String input = INPUT.replace("JAVA", kind).replace("13,", bytes.length + ",")
                 .replace("Y2xhc3MgVXNlciB7fQ==", Base64.getEncoder().encodeToString(bytes))
                 .replace(digest("class User {}"), digest(text));
         return exchange(hello + BEGIN + input + SEAL.replace(digest(INPUT), digest(input)));

@@ -35,10 +35,11 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
  * 每个受限进程只接收一个模块。封口后只按槽位访问内存副本，不接收任何宿主路径
- * 按握手能力选择纯输入核验、配置提取或模块内 Java 与配置联合提取
+ * 按握手能力选择输入核验、配置提取、模块内 Java 与配置联合提取及可选的 MVC 证据
  */
 public final class WorkerMain {
 
+    private static final String MVC = "MVC_V1";
     private static final int MEMORY_EXIT = 3;
     private static final int MAX_FRAME_BYTES = 1024 * 1024;
     private static final int MAX_INPUT_BYTES = 128 * 1024 * 1024;
@@ -83,7 +84,8 @@ public final class WorkerMain {
         require(frameLimit <= MAX_FRAME_BYTES && byteLimit <= MAX_INPUT_BYTES && JSON.writeValueAsBytes(hello).length < frameLimit);
         validate(hello, "HELLO", 4);
         capability = text(hello, "capability");
-        require(Set.of("VERIFY_INPUT", "CONFIG_V1", "PROJECT_V1").contains(capability) && number(hello, "worker_protocol") == 1);
+        require(Set.of("VERIFY_INPUT", "CONFIG_V1", "PROJECT_V1", MVC).contains(capability)
+                && number(hello, "worker_protocol") == 1);
     }
 
     /**
@@ -183,7 +185,7 @@ public final class WorkerMain {
      * 封口后才能在同一类型环境解析模块内全部 Java 文件。响应仍严格按输入槽位顺序输出
      */
     private void acknowledge(List<Slot> slots) throws IOException {
-        boolean project = "PROJECT_V1".equals(capability);
+        boolean project = "PROJECT_V1".equals(capability) || MVC.equals(capability);
         Map<String, JavaProjection> language = project ? analyze(slots) : Map.of();
         MessageDigest results = digest();
         int completed = 0;
@@ -200,7 +202,8 @@ public final class WorkerMain {
                             "reason", "SYNTAX_ERROR"), results);
                 } else {
                     language(slot, completed, projection, results);
-                    facts += projection.declarations().size() + projection.calls().size() + 1;
+                    facts += projection.declarations().size() + projection.calls().size()
+                            + projection.annotations().size() + 1;
                 }
             } else if ((project || "CONFIG_V1".equals(capability)) && !"JAVA".equals(slot.kind())) {
                 ConfigProjection projection = ConfigProjection.read(slot.kind(), slot.content(), WorkerMain::check);
@@ -231,14 +234,15 @@ public final class WorkerMain {
         }
     }
 
-    private static Map<String, JavaProjection> analyze(List<Slot> slots) throws IOException {
+    private Map<String, JavaProjection> analyze(List<Slot> slots) throws IOException {
         Map<String, ByteBuffer> sources = new LinkedHashMap<>();
         for (Slot slot : slots) {
             if ("JAVA".equals(slot.kind())) {
                 sources.put(slot.file(), slot.content().asReadOnlyBuffer());
             }
         }
-        Map<String, JavaProjection> result = JavaProjection.read(sources, WorkerMain::check);
+        Map<String, JavaProjection> result = MVC.equals(capability)
+                ? JavaProjection.readMvc(sources, WorkerMain::check) : JavaProjection.read(sources, WorkerMain::check);
         require(result.keySet().equals(sources.keySet()));
         return result;
     }
@@ -267,9 +271,36 @@ public final class WorkerMain {
             data.put("targets", call.targets().stream().map(target -> List.of(target.file(), target.declaration())).toList());
             send("FACT", data, digest);
         }
-        send("FACT", Map.of("file", slot.file(), "slot", index, "code", "JAVA_END",
+        Map<String, Object> end = new TreeMap<>(Map.of("file", slot.file(), "slot", index, "code", "JAVA_END",
                 "declarations", projection.declarations().size(), "calls", projection.calls().size(),
-                "diagnostics", projection.diagnostics()), digest);
+                "diagnostics", projection.diagnostics()));
+        if (MVC.equals(capability)) {
+            for (JavaProjection.MvcAnnotation item : projection.annotations()) {
+                annotation(slot, index, item, digest);
+            }
+            end.put("annotations", projection.annotations().size());
+        }
+        send("FACT", end, digest);
+    }
+
+    /**
+     * 注解帧只携带白名单名称和同文件原文区间，属性及叶子顺序保持不变
+     */
+    private void annotation(Slot slot, int index, JavaProjection.MvcAnnotation item, MessageDigest digest)
+            throws IOException {
+        check();
+        List<List<?>> attributes = new ArrayList<>();
+        for (JavaProjection.Attribute attribute : item.attributes()) {
+            check();
+            attributes.add(List.of(attribute.key(), attribute.start(), attribute.end(), attribute.form(),
+                    attribute.leaves().stream().map(range -> List.of(range.start(), range.end())).toList()));
+        }
+        JavaProjection.Range source = item.source();
+        send("FACT", Map.of("file", slot.file(), "slot", index, "code", "MVC_ANNOTATION",
+                "declaration", item.declaration(), "annotation", item.annotation(),
+                "start", item.start(), "end", item.end(),
+                "source", source == null ? List.of() : List.of(source.start(), source.end()),
+                "attributes", attributes), digest);
     }
 
     private boolean verify(Slot slot, int completed, MessageDigest results) throws IOException {
