@@ -25,6 +25,7 @@ import io.foliumprism.workspace.enums.ConfigIssue;
 import io.foliumprism.workspace.enums.ProjectionState;
 import io.foliumprism.workspace.exception.WorkspaceException;
 import io.foliumprism.workspace.input.FileFingerprint;
+import io.foliumprism.workspace.input.JavaFacts;
 import io.foliumprism.workspace.input.SourceText;
 import io.foliumprism.workspace.policy.DiscoveryPolicy;
 import io.foliumprism.workspace.project.ProjectIndex;
@@ -38,6 +39,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.ReadOnlyBufferException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -203,6 +205,34 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
             assertEquals(TaskCode.DENIED, assertThrows(TaskException.class,
                     () -> tasks.discoveryResult(workspace, task.id())).code());
             assertEquals(SUCCEEDED, tasks.status(workspace, task.id()).state());
+        }
+    }
+
+    @Test
+    void countsBrokenJavaAtParseAndWithholdsAnEntirelyBrokenProject() throws Exception {
+        Files.writeString(java, "class A {");
+        Path valid = Files.writeString(java.resolveSibling("B.java"), "class B {}");
+        WorkerIsolation gate = IsolationFixture.language(slot -> {
+            boolean rejected = StandardCharsets.UTF_8.decode(slot.content()).toString().equals("class A {");
+            return new JavaFacts(List.of(), List.of(), rejected ? List.of("SYNTAX_ERROR") : List.of(), rejected);
+        });
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            for (boolean usable : List.of(true, false)) {
+                if (!usable) {
+                    Files.delete(valid);
+                }
+                InputTask task = tasks.startProject(plan(gate, input), registry);
+                UUID workspace = task.request().workspaceId();
+                TaskReceipt receipt = tasks.await(workspace, task.id());
+                assertEquals(usable ? PARTIAL : FAILED, receipt.state());
+                assertEquals(usable ? 1 : 0, receipt.progress().succeeded());
+                assertEquals(1, receipt.progress().failed());
+                assertEquals(1, receipt.diagnosticCounts().get(TaskCode.SYNTAX_ERROR));
+                assertTrue(receipt.diagnostics().stream().anyMatch(item ->
+                        item.stage() == TaskStage.PARSE && item.code() == TaskCode.SYNTAX_ERROR));
+                assertEquals(usable, tasks.inputResult(workspace, task.id()).isPresent());
+                assertEquals(usable, tasks.projectResult(workspace, task.id()).isPresent());
+            }
         }
     }
 

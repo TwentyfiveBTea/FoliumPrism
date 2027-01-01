@@ -3,6 +3,7 @@ package io.foliumprism.workspace.access;
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.application.task.exception.TaskException;
+import io.foliumprism.execution.protocol.WorkerProtocol.Delivery;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
 import io.foliumprism.workspace.access.GitMetadata.Observation;
@@ -19,6 +20,7 @@ import io.foliumprism.workspace.exception.WorkspaceException;
 import io.foliumprism.workspace.git.GitState;
 import io.foliumprism.workspace.input.FileFingerprint;
 import io.foliumprism.workspace.input.InputManifest;
+import io.foliumprism.workspace.input.JavaFacts;
 import io.foliumprism.workspace.input.SourceText;
 import io.foliumprism.workspace.project.ProjectIndex;
 
@@ -26,8 +28,10 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.*;
@@ -42,6 +46,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
     private static final long CHANGE_OVERHEAD_BYTES = 512;
     private static final long PATH_WORK_BYTES_PER_CHAR = 16;
     private static final long FILE_OVERHEAD_BYTES = 2048;
+    private static final long JAVA_WORK_BYTES_PER_SOURCE_BYTE = 10;
 
     private final WorkspaceDiscovery workspace;
     private final SecureFileAccess files;
@@ -50,6 +55,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
     private final InputPlan.Progress progress;
     private final Map<File, InputSnapshot> snapshots = new HashMap<>();
     private final Map<File, FileFingerprint> fingerprints = new HashMap<>();
+    private final Map<String, JavaFacts> javaFacts = new HashMap<>();
     private boolean gitReserved;
     private long reserved;
     private long copied;
@@ -86,7 +92,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
         if (inventory.files().isEmpty()) {
             return new InputPlan.Prepared(new InputPlan.Result(inventory, null), null);
         }
-        reserveCopies();
+        reserveCopies(identify && workspace.session() != null);
         Map<Project, Version> before = new HashMap<>();
         for (Project project : inventory.projects()) {
             before.put(project, observe(project, first).version());
@@ -141,7 +147,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
         }
         checkpoint();
         ProjectInput project = identify ? new ProjectInput(binding.description(), workspace.sources(), first, manifest,
-                fingerprints, states, () -> check(0, 0)) : null;
+                fingerprints, states, () -> check(0, 0), javaFacts) : null;
         if (!identify && workspace.session() != null) {
             dispatch(runId, false);
         }
@@ -152,7 +158,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
 
     /**
      * 按已登记的仓库键和相对路径派发固定字节。仅根据逻辑键分配槽位，不预造临时输入版本
-     * 每份配置必须由同一进程交回对应投影或明确缺口，不能借用其他模块的结果
+     * 每份输入必须由同一进程交回对应投影或明确缺口，不能借用其他模块的结果
      */
     private void dispatch(UUID runId, boolean identify) throws WorkspaceException {
         progress.dispatch();
@@ -170,6 +176,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
                     project, group.stream().map(File::path).toList());
             List<Slot> slots = new ArrayList<>(group.size());
             Map<String, File> configs = new HashMap<>();
+            Set<String> sources = new HashSet<>();
             for (int index = 0; index < group.size(); index++) {
                 checkpoint();
                 File file = group.get(index);
@@ -177,14 +184,19 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
                 slots.add(new Slot(id, InputManifest.kind(file), snapshots.remove(file).content()));
                 if (identify && !file.inclusion().isJavaSource()) {
                     configs.put(id, file);
+                } else if (identify) {
+                    sources.add(id);
                 }
             }
-            Module module = new Module(runId, identities.getFirst().moduleId(), slots, identify);
-            Map<String, FileFingerprint> projections = workspace.session().collect(module, this::checkTransfer, this::reserve);
-            if (!projections.keySet().equals(configs.keySet())) {
+            String moduleId = identities.getFirst().moduleId();
+            Module module = identify ? Module.project(runId, moduleId, slots) : new Module(runId, moduleId, slots);
+            Delivery result = workspace.session().analyze(module, this::checkTransfer, this::reserve);
+            if (!result.projections().keySet().equals(configs.keySet()) || !result.javaFacts().keySet().equals(sources)
+                    || sources.stream().anyMatch(javaFacts::containsKey)) {
                 throw new TaskException(TaskCode.PROTOCOL_ERROR);
             }
-            projections.forEach((id, projection) -> fingerprints.put(configs.get(id), projection));
+            javaFacts.putAll(result.javaFacts());
+            result.projections().forEach((id, projection) -> fingerprints.put(configs.get(id), projection));
             progress.reading(0, copied);
         }
         if (!snapshots.isEmpty()) {
@@ -269,14 +281,19 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
     /**
      * 纳入净字节只计一次。预留副本、清单、解码和逐个复读的峰值空间，串行复用 Git 工作集
      */
-    private void reserveCopies() throws WorkspaceException {
+    private void reserveCopies(boolean analyze) throws WorkspaceException {
         long bytes = inventory.bytes();
         long largest = 0;
+        long largestJava = 0;
         for (File file : inventory.files()) {
             largest = Math.max(largest, file.bytes());
+            if (analyze && file.inclusion().isJavaSource()) {
+                largestJava = Math.max(largestJava, file.bytes());
+            }
             bytes += FILE_OVERHEAD_BYTES + PATH_WORK_BYTES_PER_CHAR * file.path().length();
         }
-        bytes += 4 * largest;
+        // Java 回执按文件串行核对，额外预留原文、括号索引与证据定位工作集
+        bytes += 4 * largest + JAVA_WORK_BYTES_PER_SOURCE_BYTE * largestJava;
         if (!reserve(bytes)) {
             throw new WorkspaceException(RESOURCE_LIMIT);
         }
