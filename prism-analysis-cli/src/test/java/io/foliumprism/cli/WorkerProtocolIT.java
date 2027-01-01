@@ -1,11 +1,16 @@
 package io.foliumprism.cli;
 
+import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.WorkerProcess;
 import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.execution.protocol.WorkerProtocol;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
+import io.foliumprism.workspace.enums.ConfigIssue;
+import io.foliumprism.workspace.enums.ProjectionState;
+import io.foliumprism.workspace.input.FileFingerprint;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -14,6 +19,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -49,6 +55,61 @@ class WorkerProtocolIT {
         assertEquals(0, child.get().exitValue());
         try (java.util.stream.Stream<Path> contents = Files.list(directory)) {
             assertEquals(0, contents.count());
+        }
+    }
+
+    @Test
+    void stagedWorkerProjectsOnlyApprovedDeclarationsAcrossChunks(@TempDir Path directory) throws Exception {
+        ProbeDistributionIT.checkStagedJars();
+        String prefix = "#" + "a".repeat(96 * 1024 - 3) + "😀\r\nspring:\r\n  application:\r\n    ";
+        Slot yaml = slot("1", "YAML", prefix + "name: 'products'# ignored\r\n");
+        Slot properties = slot("2", "PROPERTIES", "\uFEFFspring\\.application.name = catalog\r\n");
+        Slot empty = slot("3", "YAML", "other: value");
+        Slot duplicate = slot("4", "YAML", "spring.application.name: a\nspring.application.name: b");
+        Slot invalid = slot("5", "YAML", "spring: &anchor {}");
+        Slot overlay = slot("e", "PROPERTIES", "spring.config.import=other");
+        Slot expression = slot("6", "PROPERTIES", "spring.application.name=${missing:fallback}");
+        Slot restricted = slot("7", "YAML", "spring.application.name: '${secret:synthetic_private}'");
+        Slot flow = slot("8", "YAML", "spring:\n  {application: {other: it's, name: products}}");
+        Slot marked = slot("9", "YAML", "---\n  spring.application.name: products\n");
+        Slot bom = slot("b", "YAML", "\uFEFFspring.application: {name: products}");
+        Slot bare = slot("c", "YAML", "{spring.application.name  }");
+        Slot explicit = slot("d", "YAML", "spring: {application: {? name: products}}");
+        Slot block = slot("f", "YAML", "? spring\n:\n  application:\n    name: products");
+        Slot address = slot("a", "PROPERTIES", "spring.application.name=10.20.30.40");
+        Module module = new Module(UUID.randomUUID(), "module_" + "a".repeat(64),
+                List.of(slot("0", "JAVA", "class A {}"), yaml, properties, empty, duplicate, invalid,
+                        expression, restricted, flow, marked, address, bom, bare, explicit, overlay, block), true);
+        TaskBudget budget = TaskBudget.defaults().with(ResourceLimit.DIAGNOSTICS, 1);
+        AtomicReference<Map<String, FileFingerprint>> staged = new AtomicReference<>();
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
+            WorkerProcess.run(resources, () -> start(directory), (fromWorker, toWorker) ->
+                    staged.set(WorkerProtocol.collect(module, fromWorker, toWorker, () -> {}, budget)),
+                    () -> {}, TimeUnit.SECONDS.toNanos(25), TimeUnit.SECONDS.toNanos(2), 0);
+        }
+        Map<String, FileFingerprint> files = staged.get();
+        assertEquals(15, files.size());
+        assertEquals("products", files.get(block.fileId()).fields().getFirst().publicValue());
+        assertEquals(ConfigIssue.OVERLAY, files.get(overlay.fileId()).issue());
+        assertEquals("products", files.get(bom.fileId()).fields().getFirst().publicValue());
+        assertEquals("products", files.get(explicit.fileId()).fields().getFirst().publicValue());
+        assertEquals(ConfigIssue.EMPTY, files.get(bare.fileId()).issue());
+        assertEquals("products", files.get(flow.fileId()).fields().getFirst().publicValue());
+        assertEquals("products", files.get(marked.fileId()).fields().getFirst().publicValue());
+        assertEquals(ConfigIssue.PRIVATE, files.get(address.fileId()).issue());
+        FileFingerprint.Field field = files.get(yaml.fileId()).fields().getFirst();
+        assertEquals("products", field.publicValue());
+        assertEquals(prefix.length(), field.startUtf16());
+        assertEquals(prefix.length() + "name: 'products'".length(), field.endUtf16());
+        assertEquals("catalog", files.get(properties.fileId()).fields().getFirst().publicValue());
+        assertTrue(files.get(empty.fileId()).fields().isEmpty());
+        assertEquals(ConfigIssue.UNSAFE, files.get(invalid.fileId()).issue());
+        assertEquals(ConfigIssue.DEFAULT, files.get(expression.fileId()).issue());
+        assertEquals(ConfigIssue.PRIVATE, files.get(restricted.fileId()).issue());
+        assertEquals(List.of(ProjectionState.CONFLICT, ProjectionState.CONFLICT),
+                files.get(duplicate.fileId()).fields().stream().map(FileFingerprint.Field::state).toList());
+        for (Slot slot : List.of(expression, restricted, duplicate)) {
+            assertTrue(files.get(slot.fileId()).fields().stream().allMatch(item -> item.publicValue() == null));
         }
     }
 
