@@ -3,8 +3,14 @@ package io.foliumprism.execution.isolation;
 import io.foliumprism.execution.platform.macos.MacOsWorker;
 import io.foliumprism.execution.protocol.WorkerProtocol;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
+import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
+import io.foliumprism.workspace.input.FileFingerprint;
+import io.foliumprism.workspace.input.SourceText;
 
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.function.Supplier;
 
 /**
@@ -25,9 +31,31 @@ public final class IsolationFixture {
     }
 
     public static WorkerIsolation create(Supplier<String> policy, Exchange exchange) {
-        return withRunner(policy, (hash, resources, budget, module, check, limit, log) -> {
+        return create(policy, exchange, slot -> FileFingerprint.project(SourceText.decode(slot.content()), List.of()));
+    }
+
+    @FunctionalInterface
+    public interface Projection {
+
+        FileFingerprint read(Slot slot) throws IOException;
+    }
+
+    public static WorkerIsolation project(Projection projection) {
+        return create(() -> "test", (module, check) -> check.run(), projection);
+    }
+
+    private static WorkerIsolation create(Supplier<String> policy, Exchange exchange, Projection projection) {
+        return withRunner(policy, (hash, resources, budget, module, check, limit, log, reserve) -> {
             exchange.execute(module, check);
-            return 0;
+            Map<String, FileFingerprint> result = new HashMap<>();
+            if (module.extractConfig()) {
+                for (Slot slot : module.slots()) {
+                    if (!"JAVA".equals(slot.kind())) {
+                        result.put(slot.fileId(), projection.read(slot));
+                    }
+                }
+            }
+            return new WorkerProtocol.Delivery(0, result);
         });
     }
 

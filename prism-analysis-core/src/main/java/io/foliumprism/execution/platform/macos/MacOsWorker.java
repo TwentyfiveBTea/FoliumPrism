@@ -9,7 +9,9 @@ import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.WorkerProcess;
 import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.protocol.WorkerProtocol;
+import io.foliumprism.execution.protocol.WorkerProtocol.Delivery;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
+import io.foliumprism.workspace.input.FileFingerprint;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -19,7 +21,10 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -68,19 +73,30 @@ public final class MacOsWorker {
     public static long execute(String hash, ExecutionResources resources, TaskBudget budget, Module module,
                                Runnable check, long remainingNanos, long logRemaining)
             throws IOException, InterruptedException {
+        return collect(hash, resources, budget, module, check, remainingNanos, logRemaining, bytes -> true).logBytes();
+    }
+
+    /**
+     * 通信线程私有的暂存映射只在进程监督成功、线程回收后交付。异常退出不提供部分事实
+     */
+    public static Delivery collect(String hash, ExecutionResources resources, TaskBudget budget, Module module,
+                                   Runnable check, long remainingNanos, long logRemaining, LongPredicate reserve)
+            throws IOException, InterruptedException {
         MacOsWorker worker = new MacOsWorker();
-        return supervise(resources, () -> worker.start(hash), (input, output) -> {
+        Map<String, FileFingerprint> projections = new HashMap<>();
+        long used = supervise(resources, () -> worker.start(hash), (input, output) -> {
             try {
                 MacCodeSignature.verifyProcess(worker.child.pid(), hash);
             } catch (IOException | LinkageError failure) {
                 throw new WorkerException(UNSUPPORTED);
             }
             try {
-                WorkerProtocol.exchange(module, input, output, check, budget);
+                projections.putAll(WorkerProtocol.collect(module, input, output, check, budget, reserve));
             } catch (TaskException rejected) {
                 throw new WorkerException(rejected.code());
             }
         }, check, remainingNanos, TimeUnit.MILLISECONDS.toNanos(budget.limit(CLEANUP_MILLIS)), logRemaining);
+        return new Delivery(used, projections);
     }
 
     private Process start(String hash) throws IOException {

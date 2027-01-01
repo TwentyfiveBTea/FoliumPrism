@@ -18,6 +18,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -39,7 +40,7 @@ class WorkerIsolationTest {
         WorkerIsolation gate = new WorkerIsolation(() -> runtime("26.4"), () -> {
             reads.incrementAndGet();
             return "bad";
-        }, (hash, resources, budget, module, check, limit, log) -> fail());
+        }, (hash, resources, budget, module, check, limit, log, reserve) -> fail());
         try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
             assertEquals(DENIED, assertThrows(TaskException.class,
                     () -> gate.open(resources, TaskBudget.defaults(), () -> { throw new TaskException(DENIED); })).code());
@@ -55,11 +56,11 @@ class WorkerIsolationTest {
         AtomicReference<WorkerRuntime> current = new AtomicReference<>(runtime("26.4"));
         AtomicInteger launches = new AtomicInteger();
         WorkerIsolation gate = new WorkerIsolation(current::get, () -> "1".repeat(40),
-                (hash, host, budget, module, check, limit, log) -> {
+                (hash, host, budget, module, check, limit, log, reserve) -> {
                     if (launches.incrementAndGet() == 1) {
                         current.set(runtime("26.4.1"));
                     }
-                    return 0;
+                    return new WorkerProtocol.Delivery(0, Map.of());
                 });
         try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
             assertEquals(ISOLATION_UNAVAILABLE, assertThrows(WorkspaceException.class,
@@ -78,7 +79,7 @@ class WorkerIsolationTest {
     void previousMacOsPolicyCannotAuthorizeTheRevisedWorker() {
         WorkerIsolation gate = new WorkerIsolation(
                 () -> new WorkerRuntime("Mac OS X", "26.3", "aarch64", Runtime.version(), 1, "macos-app-sandbox-v2"),
-                () -> fail("不匹配的环境不得打开发行物"), (hash, host, budget, module, check, limit, log) -> fail());
+                () -> fail("不匹配的环境不得打开发行物"), (hash, host, budget, module, check, limit, log, reserve) -> fail());
         assertFalse(gate.hasCandidate());
         try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
             assertEquals(ISOLATION_UNAVAILABLE, assertThrows(WorkspaceException.class,
@@ -137,10 +138,10 @@ class WorkerIsolationTest {
         List<Long> limits = new ArrayList<>();
         AtomicReference<Module> sample = new AtomicReference<>();
         WorkerIsolation gate = IsolationFixture.withRunner(() -> "one",
-                (hash, resources, budget, module, check, limit, log) -> {
+                (hash, resources, budget, module, check, limit, log, reserve) -> {
                     sample.set(module);
                     limits.add(log);
-                    return 1;
+                    return new WorkerProtocol.Delivery(1, Map.of());
                 });
         try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
             TaskBudget tiny = TaskBudget.defaults().with(ResourceLimit.LOG_BYTES, 2);

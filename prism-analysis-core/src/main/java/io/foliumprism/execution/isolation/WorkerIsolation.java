@@ -6,16 +6,20 @@ import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.platform.macos.MacOsWorker;
+import io.foliumprism.execution.protocol.WorkerProtocol.Delivery;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
 import io.foliumprism.identity.CanonicalJson;
 import io.foliumprism.workspace.exception.WorkspaceException;
+import io.foliumprism.workspace.input.FileFingerprint;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
 import java.util.function.Supplier;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.*;
@@ -32,8 +36,9 @@ public final class WorkerIsolation {
     @FunctionalInterface
     interface Runner {
 
-        long execute(String hash, ExecutionResources resources, TaskBudget budget, Module module,
-                     Runnable check, long remainingNanos, long logRemaining) throws IOException, InterruptedException;
+        Delivery execute(String hash, ExecutionResources resources, TaskBudget budget, Module module,
+                         Runnable check, long remainingNanos, long logRemaining, LongPredicate reserve)
+                throws IOException, InterruptedException;
     }
 
     private final Supplier<WorkerRuntime> current;
@@ -50,7 +55,7 @@ public final class WorkerIsolation {
      * 仅受信宿主提供程序摘要。运行时不能通过环境变量、项目文件或待验应用自行授权
      */
     public static WorkerIsolation installed() {
-        return new WorkerIsolation(WorkerRuntime::current, MacOsWorker::installedDigest, MacOsWorker::execute);
+        return new WorkerIsolation(WorkerRuntime::current, MacOsWorker::installedDigest, MacOsWorker::collect);
     }
 
     /**
@@ -83,7 +88,7 @@ public final class WorkerIsolation {
         ByteBuffer bytes = UTF_8.encode(" ");
         String probeId = CanonicalJson.hash(List.of("worker-probe", UUID.randomUUID().toString()));
         Module probe = new Module(UUID.randomUUID(), "module_" + probeId,
-                List.of(new Slot("file_" + probeId, "JAVA", bytes)));
+                List.of(new Slot("file_" + probeId, "JAVA", bytes)), true);
         try {
             session.transfer(probe, () -> {});
         } catch (TaskException failure) {
@@ -155,6 +160,13 @@ public final class WorkerIsolation {
          * 监督或交接失败即终止本次会话，重试必须重新预检
          */
         public void transfer(Module module, Runnable taskCheck) {
+            collect(module, taskCheck, bytes -> true);
+        }
+
+        /**
+         * 在同一监督范围交付已封闭的配置事实，交付前再次检查授权、时限及日志额度
+         */
+        public Map<String, FileFingerprint> collect(Module module, Runnable taskCheck, LongPredicate reserve) {
             Runnable check = () -> {
                 taskCheck.run();
                 check();
@@ -163,13 +175,15 @@ public final class WorkerIsolation {
                 check.run();
                 long moduleLimit = TimeUnit.MILLISECONDS.toNanos(budget.limit(MODULE_MILLIS));
                 long nanos = Math.min(deadline - System.nanoTime(), moduleLimit);
-                long used = runner.execute(hash, resources, budget, module, check, nanos,
-                        budget.limit(LOG_BYTES) - logBytes);
+                Delivery delivery = runner.execute(hash, resources, budget, module, check, nanos,
+                        budget.limit(LOG_BYTES) - logBytes, reserve);
+                long used = delivery.logBytes();
                 if (!budget.fits(LOG_BYTES, logBytes, used)) {
                     throw new TaskException(RESOURCE_LIMIT);
                 }
                 logBytes += used;
                 check.run();
+                return delivery.projections();
             } catch (TaskException failure) {
                 throw stop(failure.code());
             } catch (WorkerException failure) {
