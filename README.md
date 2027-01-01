@@ -26,7 +26,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ## 模块与验证范围
 
-- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算、工程归属、服务身份、Java 事实核验、MVC 目录、Feign 请求及服务和端点判定、任务编排及内存语义图，并提供 Java 自检入口，启动独立 JVM 并校验结果。
+- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算、工程归属、服务身份、Java 事实核验、MVC 目录、Feign 请求及服务和端点判定、任务编排、内存语义图及固定版本查询，并提供 Java 自检入口，启动独立 JVM 并校验结果。
 - `prism-analysis-worker` 保留内置 JDT 自检入口，另在受限进程内核验输入、提取配置、解析同模块 Java 源码及定位直接 MVC 和 OpenFeign 注解。
 - `prism-analysis-cli` 通过 picocli 调用 Core，组装 `target/probe/lib/` 和 `target/probe/worker/lib/` 两组原始 JAR。自检时请保留两者的相对位置，只运行自己构建的受信产物。
 
@@ -275,6 +275,29 @@ Core 在打开目标目录前用一字节受控输入预检。每个模块使用
 
 运行完整构建后按[隔离复验说明](#worker-隔离与仓库准入)运行本机对照。[验收脚本](prism-analysis-worker/src/test/native/macos/verify.py)在宿主进程外读取冻结答案，核对 E01 的 28 个 F 用例及基准证据。八种方法共用同一路径的附加用例单独验证。
 
+### 固定版本检索与追踪
+
+步骤 12 在 Core 提供[只读查询会话](prism-analysis-core/src/main/java/io/foliumprism/application/query/QuerySession.java)。受信宿主创建 `TaskCoordinator` 时传入共享执行资源和该 Worker 平台类型库的 SHA-256 摘要。工程任务完成后，以 `openQuery(runId, access)` 固定本次分析。原有构造方式仍可分析，缺少受信平台摘要时打开查询返回 `UNSUPPORTED`。独立的已核验内存图可用 `QueryWorkspace.open`，没有回源能力。
+
+| 操作 | 读取与判断 |
+| --- | --- |
+| `open` | 查看工作区、范围、输入、规则配置、快照、覆盖缺口、缺失依赖和支持的检索类型。当前或历史视图都不保证磁盘文件未变 |
+| `query` | 按记录 ID 定位，或对类型、服务名、保存的接口模板、限定签名取交集。大小写精确匹配。通过来源和方法集区分同名服务及同路径接口 |
+| `trace` | 按方向、关系种类、状态和深度逐层展开。保留原始边方向、调用位置、路径、回指、排除依据和未解断点。深度默认 6，最大 12 |
+| `evidence` | 默认返回证据摘要。位置和原文分别授权。只有本机再次通过授权、隔离、文件身份及内容校验时才返回可安全展示的 Java 调用片段，最多 4 KiB 或 20 行 |
+
+例如查找 `products` 服务的 `HTTP_ENDPOINT` 和模板 `/products/{sku}`，先用 `methods` 区分 GET 和 POST，再按 GET 端点 ID 反查。两次调用同一方法会保留两处位置。可通过 `source_evidence_ids` 调取证据。多候选仍要核对原判定及各项原因，不能凭一页只有一条记录认定唯一。
+
+默认每页 100 项，最多 500 项、1,000 个节点、2,000 条边和 2 MiB 响应。继续查询时传入原条件、预算及一次性游标，累计最多访问 20,000 条边、执行 10 秒。每工作区最多 128 个游标，每个进度最多 1 MiB，15 分钟过期。查看 `page.has_more` 和 `page.reason` 区分可续页与不可续截断。完整范围无命中返回 `NO_MATCH`，指定记录缺失返回 `NOT_FOUND`，范围不全或请求的片段不可交付时保留可见内容并返回 `PARTIAL`。无法安全交付时由 `QueryException` 提供稳定状态。
+
+关闭会话会释放自己的续查进度。换版后旧游标失效，原回执仍保留且授权有效时可从旧版重新查询。局部分析不替换最近完整分析。当前仅支持宿主进程内的查询，尚未提供持久历史、交换包读写或面向用户的 CLI 和 SDK 查询入口。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=*Query*Test,*TraceTest,TraceBreakTest,GraphSearchTest,VisibleDetailsTest,PageProgressTest,CursorStoreTest,*Evidence*Test,RepositoryAdmissionTest' test
+```
+
+完整构建后按[隔离复验说明](#worker-隔离与仓库准入)运行本机对照。[查询联验](prism-analysis-worker/src/test/native/macos/QueryTrial.java)使用独立临时语料，覆盖反查、删除调用、缩小页长、取得片段和源码变更后拒绝交付原文。
+
 ### Core 包结构
 
 以 [`io.foliumprism`](prism-analysis-core/src/main/java/io/foliumprism) 为根包，按功能域组织代码。异常和枚举分别放在所属功能域的 `exception` 和 `enums` 子包。
@@ -283,6 +306,9 @@ Core 在打开目标目录前用一字节受控输入预检。每个模块使用
 | --- | --- | --- |
 | `api` | Java 自检入口 | `EngineProbe` |
 | `api.task`、`api.task.enums` | 请求、回执、预算、诊断及状态约束 | `AnalysisRequest`、`TaskReceipt`、`TaskBudget`、`Diagnostic`、`TaskState` |
+| `api.query`、`api.query.enums`、`api.query.exception` | 只读请求、响应、预算和状态 | `SearchQuery`、`TraceQuery`、`QueryLimits`、`QueryResponse`、`QueryStatus`、`QueryException` |
+| `application.query` | 固定版本、核验权限、计量、分页和交付 | `QueryWorkspace`、`QuerySnapshot`、`QueryAccess`、`QuerySession` |
+| `query`、`query.search`、`query.trace`、`query.evidence` | 逐项检索、双向遍历及证据披露 | `ResultStream`、`GraphSearch`、`GraphTrace`、`EvidenceReader` |
 | `application.task` | 登记、调度、计量、取消、校验与生效决定 | `TaskCoordinator`、`TaskRun`、`TaskSource` |
 | `application.task.enums`、`application.task.exception` | 输入类型和受控拒绝原因 | `InputKind`、`TaskException` |
 | `execution` | 宿主共享额度、任务线程、定时器、进程监督和自检 | `ExecutionResources`、`WorkerProcess`、`ProbeProcess` |
