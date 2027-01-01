@@ -1,5 +1,6 @@
 package io.foliumprism.worker.protocol;
 
+import io.foliumprism.worker.config.ConfigProjection;
 import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.json.JsonFactory;
@@ -32,7 +33,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
  * 每个受限进程只接收一个模块。封口后只按槽位访问内存副本，不接收任何宿主路径
- * 当前能力只核验输入字节和编码，不提取业务语义
+ * 按握手能力选择纯输入核验或在核验后提取配置，Java 槽位仍只验证输入
  */
 public final class WorkerMain {
 
@@ -58,6 +59,7 @@ public final class WorkerMain {
     private final OutputStream output;
     private final MessageDigest inputs = digest();
     private final Map<String, String> identity;
+    private final String capability;
     private final int frameLimit;
     private final int byteLimit;
     private int received;
@@ -77,7 +79,8 @@ public final class WorkerMain {
         byteLimit = number(hello, "input_bytes");
         require(frameLimit <= MAX_FRAME_BYTES && byteLimit <= MAX_INPUT_BYTES && JSON.writeValueAsBytes(hello).length < frameLimit);
         validate(hello, "HELLO", 4);
-        require("VERIFY_INPUT".equals(hello.get("capability")) && number(hello, "worker_protocol") == 1);
+        capability = text(hello, "capability");
+        require(Set.of("VERIFY_INPUT", "CONFIG_V1").contains(capability) && number(hello, "worker_protocol") == 1);
     }
 
     /**
@@ -117,7 +120,7 @@ public final class WorkerMain {
     }
 
     private void run() throws IOException {
-        send("READY", Map.of("worker_protocol", 1, "capability", "VERIFY_INPUT",
+        send("READY", Map.of("worker_protocol", 1, "capability", capability,
                 "java", Runtime.version().toString()), null);
         Map<?, ?> begin = receive("BEGIN", 2);
         int count = number(begin, "files");
@@ -174,25 +177,70 @@ public final class WorkerMain {
     }
 
     /**
-     * 只返回固定分类和已授权逻辑身份。配置不报告原文长度或可枚举的原值摘要
+     * 按协商能力返回核验分类或配置声明及位置。只传获准的公开值，不报告原文长度和摘要
      */
     private void acknowledge(List<Slot> slots) throws IOException {
         MessageDigest results = digest();
         int completed = 0;
         int problems = 0;
+        int rejectedInputs = 0;
+        int facts = 0;
         for (Slot slot : slots) {
             completed++;
-            try {
-                int length = UTF_8.newDecoder().decode(slot.content().asReadOnlyBuffer()).length();
-                send("FACT", Map.of("code", "INPUT_VERIFIED", "slot", completed, "file", slot.file(),
-                        "start", 0, "end", "JAVA".equals(slot.kind()) ? length : 0), results);
-            } catch (CharacterCodingException invalid) {
-                require(++problems <= MAX_DIAGNOSTICS);
+            if ("CONFIG_V1".equals(capability) && !"JAVA".equals(slot.kind())) {
+                ConfigProjection projection = ConfigProjection.read(slot.kind(), slot.content(), () -> {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new java.util.concurrent.CancellationException();
+                    }
+                });
+                if (projection.problem() != null) {
+                    // 每份配置至多一条拒绝帧，不占用致命输入拒绝额度
+                    problems++;
+                    send("PROBLEM", Map.of("code", "CONFIG_REJECTED", "slot", completed, "file", slot.file(),
+                            "reason", projection.problem()), results);
+                } else {
+                    configuration(slot, completed, projection, results);
+                    facts += projection.fields().size() + 1;
+                }
+            } else if (verify(slot, completed, results)) {
+                facts++;
+            } else {
+                require(++rejectedInputs <= MAX_DIAGNOSTICS);
+                problems++;
                 send("PROBLEM", Map.of("code", "INPUT_REJECTED", "slot", completed, "file", slot.file()), results);
             }
             send("PROGRESS", Map.of("completed", completed), null);
         }
-        send("DONE", Map.of("facts", completed - problems, "problems", problems, "sha256", finish(results)), null);
+        send("DONE", Map.of("facts", facts, "problems", problems, "sha256", finish(results)), null);
+    }
+
+    private boolean verify(Slot slot, int completed, MessageDigest results) throws IOException {
+        try {
+            int length = UTF_8.newDecoder().decode(slot.content().asReadOnlyBuffer()).length();
+            send("FACT", Map.of("code", "INPUT_VERIFIED", "slot", completed, "file", slot.file(),
+                    "start", 0, "end", "JAVA".equals(slot.kind()) ? length : 0), results);
+            return true;
+        } catch (CharacterCodingException invalid) {
+            return false;
+        }
+    }
+
+    /**
+     * 每条声明独占一帧。文件结束事实覆盖空投影并封闭声明数量，拒绝时不发送部分字段
+     */
+    private void configuration(Slot slot, int index, ConfigProjection projection, MessageDigest results)
+            throws IOException {
+        for (ConfigProjection.Field field : projection.fields()) {
+            Map<String, Object> data = new TreeMap<>(Map.of("code", "CONFIG_FIELD", "slot", index,
+                    "file", slot.file(), "key", "spring.application.name", "ordinal", field.ordinal(),
+                    "state", field.state(), "reason", field.reason(), "start", field.start(), "end", field.end()));
+            if (field.publicValue() != null) {
+                data.put("value", field.publicValue());
+            }
+            send("FACT", data, results);
+        }
+        send("FACT", Map.of("code", "CONFIG_END", "slot", index, "file", slot.file(),
+                "count", projection.fields().size()), results);
     }
 
     private record Slot(String file, String kind, ByteBuffer content) {}

@@ -10,6 +10,7 @@ import java.io.InterruptedIOException;
 import java.io.PrintStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -126,6 +127,53 @@ class WorkerMainTest {
         assertTrue(output.contains("\"problems\":1"));
         assertTrue(output.contains("\"facts\":0"));
         assertFalse(output.contains("/2xhc3"));
+    }
+
+    @Test
+    void reportsOnlyApprovedFieldsAfterSealingAndCountsTheWholeProjection() throws Exception {
+        String secret = "synthetic_secret";
+        String text = "spring.application.name=products\r\npassword=" + secret;
+        String output = configuration(text);
+        List<String> frames = output.lines().toList();
+        assertEquals(5, frames.size());
+        assertTrue(frames.getFirst().contains("CONFIG_V1"));
+        assertTrue(frames.get(1).contains("\"code\":\"CONFIG_FIELD\",\"end\":32"));
+        assertTrue(frames.get(1).contains("\"value\":\"products\""));
+        assertTrue(frames.get(2).contains("\"code\":\"CONFIG_END\",\"count\":1"));
+        assertTrue(frames.getLast().contains("\"facts\":2"));
+        assertTrue(frames.getLast().contains(digest(frames.get(1) + "\n" + frames.get(2) + "\n")));
+        assertFalse(output.contains(secret));
+        assertFalse(output.contains(digest(text)));
+        assertTrue(configuration("").contains("\"count\":0"));
+        String refused = configuration("spring.config.import=private");
+        assertTrue(refused.contains("\"code\":\"CONFIG_REJECTED\""));
+        assertTrue(refused.contains("\"problems\":1"));
+        assertFalse(refused.contains("private"));
+    }
+
+    @Test
+    void countsUtf8InputBytesAndReturnsUtf16DeclarationOffsets() throws Exception {
+        String prefix = "\uFEFF#中文😀\r\n";
+        String declaration = "spring.application.name=products";
+        String output = configuration(prefix + declaration + "\r\n");
+        String field = output.lines().toList().get(1);
+        assertTrue(field.contains("\"start\":" + prefix.length() + ","));
+        assertTrue(field.contains("\"end\":" + (prefix.length() + declaration.length()) + ","));
+        assertTrue(field.contains("\"value\":\"products\""));
+        assertFalse(output.contains("中文"));
+    }
+
+    private static String configuration(String text) throws Exception {
+        byte[] bytes = text.getBytes(UTF_8);
+        String hello = HELLO.replace("VERIFY_INPUT", "CONFIG_V1").replace("13,", bytes.length + ",");
+        String input = INPUT.replace("JAVA", "PROPERTIES").replace("13,", bytes.length + ",")
+                .replace("Y2xhc3MgVXNlciB7fQ==", Base64.getEncoder().encodeToString(bytes))
+                .replace(digest("class User {}"), digest(text));
+        return exchange(hello + BEGIN + input + SEAL.replace(digest(INPUT), digest(input)));
+    }
+
+    private static String digest(String value) throws NoSuchAlgorithmException {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(UTF_8)));
     }
 
     private static String exchange(String request) throws IOException {
