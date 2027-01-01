@@ -134,7 +134,8 @@ final class JavaDeclarations {
         }
     }
 
-    JavaProjection project(Map<MethodBinding, Matches> targets, Runnable check) {
+    JavaProjection project(Map<MethodBinding, Matches> targets, Runnable check,
+                           CompilationUnitDeclaration mvcUnit) {
         JavaCalls calls = new JavaCalls(targets, errors, diagnostics, check);
         for (int i = 0; i < declarations.size(); i++) {
             AbstractMethodDeclaration method = methods.get(declarations.get(i).start());
@@ -142,7 +143,9 @@ final class JavaDeclarations {
                 calls.collect(i, method, declarations.get(i).binding().equals("CONFLICT"));
             }
         }
-        return new JavaProjection(declarations, calls.result(), List.copyOf(diagnostics), false);
+        List<JavaProjection.MvcAnnotation> annotations = mvcUnit == null ? List.of()
+                : MvcAnnotations.read(mvcUnit, declarations, diagnostics, check);
+        return new JavaProjection(declarations, calls.result(), List.copyOf(diagnostics), false, annotations);
     }
 
     private void type(TypeDeclaration type, String owner) {

@@ -37,13 +37,19 @@ final class JavaModule {
 
     private final Compiler compiler;
     private final Runnable check;
+    private final boolean mvc;
     private final Map<String, CompilationUnitDeclaration> units = new LinkedHashMap<>();
 
-    private JavaModule(FileSystem platform, Runnable check) {
+    private JavaModule(FileSystem platform, Runnable check, boolean mvc) {
         this.check = check;
+        this.mvc = mvc;
         CompilerOptions options = new CompilerOptions();
         options.complianceLevel = options.sourceLevel = options.targetJDK = ClassFileConstants.JDK21;
         options.enablePreviewFeatures = false;
+        if (mvc) {
+            // 保留相邻字符串字面量各自的原文位置，避免解析期折叠为单个区间
+            options.parseLiteralExpressionsAsConstants = false;
+        }
         options.processAnnotations = false;
         options.generateClassFiles = false;
         // 展示限额不能截掉后续调用核验所需的编译错误
@@ -53,12 +59,12 @@ final class JavaModule {
         compiler.useSingleThread = true;
     }
 
-    static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check) {
+    static Map<String, JavaProjection> read(Map<String, ByteBuffer> files, Runnable check, boolean mvc) {
         check.run();
         String jrt = Path.of(System.getProperty("java.home"), "lib", "jrt-fs.jar").toString();
         FileSystem platform = new FileSystem(new String[]{jrt}, new String[0], UTF_8.name());
         try {
-            return new JavaModule(platform, check).resolve(files);
+            return new JavaModule(platform, check, mvc).resolve(files);
         } finally {
             platform.cleanup();
         }
@@ -110,7 +116,7 @@ final class JavaModule {
         });
         declarations.forEach((file, source) -> {
             check.run();
-            result.put(file, source.project(targets, check));
+            result.put(file, source.project(targets, check, mvc ? units.get(file) : null));
         });
         return Map.copyOf(result);
     }
