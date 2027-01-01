@@ -59,7 +59,7 @@ public final class InputManifest {
         for (RepositoryFiles repository : repositories.values()) {
             Project project = repository.project;
             records.add(repository.record(states.get(project)));
-            repository.identify(description.workspaceId(), identities);
+            identities.addAll(identify(description.workspaceId(), project, repository.files.keySet()));
             String name = description.bindings().get(project.repoKey());
             if (name != null) {
                 bindings.add(Map.of("repo_key", project.repoKey(), "service_name", name));
@@ -75,6 +75,20 @@ public final class InputManifest {
     public static String kind(File file) {
         return file.inclusion().isJavaSource() ? "JAVA"
                 : file.path().endsWith(".properties") ? "PROPERTIES" : "YAML";
+    }
+
+    /**
+     * 按既定路径顺序计算与内容无关的逻辑身份，进程派发和最终清单共用同一规则
+     */
+    public static List<Identity> identify(UUID workspace, Project project, Iterable<String> paths) {
+        String repository = StableIds.repository(workspace, project.repoKey());
+        String module = StableIds.module(workspace, repository, project.moduleKey(), project.sourceSet());
+        List<Identity> identities = new ArrayList<>();
+        for (String path : paths) {
+            identities.add(new Identity(repository, module, StableIds.file(workspace, repository, path),
+                    project.repoKey(), path));
+        }
+        return List.copyOf(identities);
     }
 
     private static final class RepositoryFiles {
@@ -100,15 +114,6 @@ public final class InputManifest {
             }
             if (!source) {
                 configs.add(path);
-            }
-        }
-
-        void identify(UUID workspace, List<Identity> identities) {
-            String repository = StableIds.repository(workspace, project.repoKey());
-            String module = StableIds.module(workspace, repository, project.moduleKey(), project.sourceSet());
-            for (String path : files.keySet()) {
-                identities.add(new Identity(repository, module, StableIds.file(workspace, repository, path),
-                        project.repoKey(), path));
             }
         }
 
