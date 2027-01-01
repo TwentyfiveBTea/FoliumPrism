@@ -11,12 +11,12 @@ record WorkerRuntime(String os, String version, String architecture, Runtime.Ver
 
     static WorkerRuntime current() {
         return new WorkerRuntime(System.getProperty("os.name"), System.getProperty("os.version"),
-                System.getProperty("os.arch"), Runtime.version(), WorkerProtocol.VERSION, MacOsWorker.POLICY);
+                System.getProperty("os.arch"), Runtime.version(), WorkerProtocol.PRISM_LINK_VERSION, MacOsWorker.POLICY);
     }
 
     boolean supported() {
         return MacOsSecureFileAccess.supportsMac(os, architecture, version)
                 && java != null && java.feature() == 21 && java.pre().isEmpty()
-                && protocol == WorkerProtocol.VERSION && MacOsWorker.POLICY.equals(policy);
+                && protocol == WorkerProtocol.PRISM_LINK_VERSION && MacOsWorker.POLICY.equals(policy);
     }
 }

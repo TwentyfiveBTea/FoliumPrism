@@ -2,6 +2,7 @@ package io.foliumprism.workspace.access;
 
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.isolation.IsolationFixture;
 import io.foliumprism.execution.isolation.WorkerIsolation;
 import io.foliumprism.execution.policy.ExecutionPolicy;
@@ -40,7 +41,7 @@ class RepositoryGateTest {
             for (WorkerIsolation gate : List.of(WorkerIsolation.installed(), failed)) {
                 WorkspaceException failure = assertThrows(WorkspaceException.class, () ->
                         WorkspaceDiscovery.preflight(request, policy, TaskBudget.defaults(), null,
-                                resources, gate, () -> {}, observed));
+                                resources, gate, () -> {}, observed, AnalysisPlan.forTask(true)));
                 assertEquals(WorkspaceRejectionReason.ISOLATION_UNAVAILABLE, failure.reason());
                 assertFalse(failure.toString().contains("SYNTHETIC_PRIVATE"));
             }

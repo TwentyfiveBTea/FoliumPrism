@@ -3,6 +3,7 @@ package io.foliumprism.workspace.access;
 import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.isolation.WorkerIsolation;
 import io.foliumprism.workspace.access.SecureFileAccess.DirectoryRequest;
 import io.foliumprism.workspace.access.SecureFileAccess.Identity;
@@ -46,9 +47,9 @@ final class WorkspaceAccess {
      * 在打开第一个目录之前复验隔离能力。仅在成功时向宿主提供绑定本次授权的访问器
      */
     static GuardedFileAccess requireIsolation(WorkerIsolation isolation, ExecutionResources resources,
-                                              TaskBudget budget, Runnable check, FileAccessProvider provider)
-            throws WorkspaceException {
-        WorkerIsolation.Session session = isolation.open(resources, budget, check);
+                                              TaskBudget budget, Runnable check, FileAccessProvider provider,
+                                              AnalysisPlan plan) throws WorkspaceException {
+        WorkerIsolation.Session session = isolation.open(resources, budget, check, plan);
         return new GuardedFileAccess(provider.open(), session);
     }
 

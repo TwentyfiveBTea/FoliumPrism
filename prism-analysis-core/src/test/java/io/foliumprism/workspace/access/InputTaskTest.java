@@ -57,7 +57,7 @@ class InputTaskTest extends WorkspaceDirectories {
 
     private DiscoveryPlan plan(SecureFileAccess files, TaskBudget budget) {
         AnalysisRequest intent = new AnalysisRequest(UUID.randomUUID(), UUID.randomUUID(), budget);
-        return new DiscoveryPlan(intent, (resources, check) -> WorkspaceDiscovery.prepare(request,
+        return new DiscoveryPlan(intent, (resources, check, scope) -> WorkspaceDiscovery.prepare(request,
                 new DiscoveryPolicy(Set.of(input), Set.of()), budget, out, files, check));
     }
 

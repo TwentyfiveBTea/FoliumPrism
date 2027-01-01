@@ -3,6 +3,7 @@ package io.foliumprism.workspace.access;
 import io.foliumprism.api.task.AnalysisRequest;
 import io.foliumprism.application.task.TaskCoordinator.InventoryPermit;
 import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.isolation.WorkerIsolation;
 import io.foliumprism.workspace.configuration.WorkspaceRequest;
 import io.foliumprism.workspace.exception.WorkspaceException;
@@ -20,7 +21,8 @@ public final class DiscoveryPlan {
     @FunctionalInterface
     interface Preflight {
 
-        WorkspaceDiscovery prepare(ExecutionResources resources, Runnable check) throws WorkspaceException;
+        WorkspaceDiscovery prepare(ExecutionResources resources, Runnable check, AnalysisPlan plan)
+                throws WorkspaceException;
     }
 
     private final AnalysisRequest task;
@@ -46,7 +48,7 @@ public final class DiscoveryPlan {
 
     static DiscoveryPlan forScan(AnalysisRequest task, WorkspaceRequest request, DiscoveryPolicy policy,
                                  InventoryAdmission admission) {
-        return new DiscoveryPlan(task, (resources, check) -> WorkspaceDiscovery.inventory(request, policy,
+        return new DiscoveryPlan(task, (resources, check, plan) -> WorkspaceDiscovery.inventory(request, policy,
                 task.budget(), resources, admission, check), true);
     }
 
@@ -56,8 +58,8 @@ public final class DiscoveryPlan {
     public static DiscoveryPlan forAnalysis(AnalysisRequest task, WorkspaceRequest request, DiscoveryPolicy policy,
                                             OutputPlan output) {
         Objects.requireNonNull(output);
-        return new DiscoveryPlan(task, (resources, check) -> WorkspaceDiscovery.preflight(request, policy, task.budget(),
-                output, resources, WorkerIsolation.installed(), check, FileAccessProvider::current));
+        return new DiscoveryPlan(task, (resources, check, plan) -> WorkspaceDiscovery.preflight(request, policy, task.budget(),
+                output, resources, WorkerIsolation.installed(), check, FileAccessProvider::current, plan));
     }
 
     public AnalysisRequest task() {
@@ -71,7 +73,7 @@ public final class DiscoveryPlan {
         if (!inventoryOnly || permit == null) {
             throw new WorkspaceException(DENIED);
         }
-        return preflight.prepare(permit.resources(), permit);
+        return preflight.prepare(permit.resources(), permit, AnalysisPlan.forTask(false));
     }
 
     /**
@@ -92,9 +94,17 @@ public final class DiscoveryPlan {
      * 正式请求与后续模块共用同一宿主的进程额度，禁止按请求创建新的执行资源
      */
     public WorkspaceDiscovery prepare(ExecutionResources resources, Runnable check) throws WorkspaceException {
+        return prepare(resources, check, true);
+    }
+
+    /**
+     * 在访问工作区前按本次任务的用途锁定解析范围
+     */
+    public WorkspaceDiscovery prepare(ExecutionResources resources, Runnable check, boolean identify)
+            throws WorkspaceException {
         if (inventoryOnly) {
             throw new WorkspaceException(DENIED);
         }
-        return preflight.prepare(resources, check);
+        return preflight.prepare(resources, check, AnalysisPlan.forTask(identify));
     }
 }

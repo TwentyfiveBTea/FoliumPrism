@@ -1,7 +1,6 @@
 package io.foliumprism.execution.isolation;
 
 import io.foliumprism.execution.platform.macos.MacOsWorker;
-import io.foliumprism.execution.protocol.WorkerProtocol;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -10,7 +9,7 @@ class WorkerRuntimeTest {
 
     private WorkerRuntime runtime(String version, String arch, String java) {
         return new WorkerRuntime("Mac OS X", version, arch, Runtime.Version.parse(java),
-                WorkerProtocol.VERSION, MacOsWorker.POLICY);
+                1, MacOsWorker.POLICY);
     }
 
     @Test

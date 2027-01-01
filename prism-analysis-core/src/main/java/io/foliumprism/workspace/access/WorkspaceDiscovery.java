@@ -2,6 +2,7 @@ package io.foliumprism.workspace.access;
 
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.isolation.WorkerIsolation;
 import io.foliumprism.workspace.access.WorkspaceAccess.Root;
 import io.foliumprism.workspace.configuration.Repository;
@@ -98,12 +99,13 @@ public final class WorkspaceDiscovery {
      */
     static WorkspaceDiscovery preflight(WorkspaceRequest request, DiscoveryPolicy policy, TaskBudget budget,
                                         OutputPlan output, ExecutionResources resources, WorkerIsolation isolation,
-                                        Runnable check, FileAccessProvider provider) throws WorkspaceException {
+                                        Runnable check, FileAccessProvider provider, AnalysisPlan plan)
+            throws WorkspaceException {
         if (policy.inventoryOnly()) {
             throw new WorkspaceException(DENIED);
         }
         validateIntent(request, policy, budget);
-        GuardedFileAccess files = WorkspaceAccess.requireIsolation(isolation, resources, budget, check, provider);
+        GuardedFileAccess files = WorkspaceAccess.requireIsolation(isolation, resources, budget, check, provider, plan);
         return prepare(request, policy, budget, output, files, files.session()::check, files.session());
     }
 

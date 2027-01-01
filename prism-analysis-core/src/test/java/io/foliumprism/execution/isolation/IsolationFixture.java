@@ -61,13 +61,11 @@ public final class IsolationFixture {
             exchange.execute(module, check);
             Map<String, FileFingerprint> result = new HashMap<>();
             Map<String, JavaFacts> facts = new HashMap<>();
-            if (module.extractConfig()) {
-                for (Slot slot : module.slots()) {
-                    if (!"JAVA".equals(slot.kind())) {
-                        result.put(slot.fileId(), projection.read(slot));
-                    } else if (module.extractJava()) {
-                        facts.put(slot.fileId(), language.apply(slot));
-                    }
+            for (Slot slot : module.slots()) {
+                if ("JAVA".equals(slot.kind()) && module.extractJava()) {
+                    facts.put(slot.fileId(), language.apply(slot));
+                } else if (!"JAVA".equals(slot.kind()) && module.extractConfig()) {
+                    result.put(slot.fileId(), projection.read(slot));
                 }
             }
             return new WorkerProtocol.Delivery(0, result, facts);
@@ -77,7 +75,7 @@ public final class IsolationFixture {
     static WorkerIsolation withRunner(Supplier<String> policy, WorkerIsolation.Runner runner) {
         String initial = policy.get();
         Supplier<WorkerRuntime> current = () -> new WorkerRuntime("Mac OS X", "26.3", "aarch64",
-                Runtime.Version.parse("21"), WorkerProtocol.VERSION,
+                Runtime.Version.parse("21"), WorkerProtocol.PRISM_LINK_VERSION,
                 initial.equals(policy.get()) ? MacOsWorker.POLICY : "unavailable");
         return new WorkerIsolation(current, () -> "1".repeat(40), runner);
     }

@@ -187,7 +187,7 @@ public final class TaskCoordinator implements AutoCloseable {
         Revision revision = preflight(plan.task());
         try (Reservation reservation = reserve(previous == null ? plan.task() : previous.request)) {
             Runnable check = guard(plan.task(), revision, reservation);
-            WorkspaceDiscovery workspace = plan.prepare(resources, check);
+            WorkspaceDiscovery workspace = plan.prepare(resources, check, intent.identify());
             if (intent.identify()) {
                 workspace.checkProjectBindings();
             }

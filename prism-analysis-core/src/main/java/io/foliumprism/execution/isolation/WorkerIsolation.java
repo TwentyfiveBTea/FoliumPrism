@@ -4,6 +4,7 @@ import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.platform.macos.MacOsWorker;
 import io.foliumprism.execution.protocol.WorkerProtocol.Delivery;
@@ -73,6 +74,14 @@ public final class WorkerIsolation {
      * 不接收任何项目路径。预检也占用宿主进程许可和本次总时限，每次调用创建独立通道
      */
     public Session open(ExecutionResources resources, TaskBudget budget, Runnable authority) throws WorkspaceException {
+        return open(resources, budget, authority, AnalysisPlan.forTask(false));
+    }
+
+    /**
+     * 用正式交付的协议和能力组合执行一次隔离正对照。不允许在会话中换用旧协议或改变执行范围
+     */
+    public Session open(ExecutionResources resources, TaskBudget budget, Runnable authority, AnalysisPlan plan)
+            throws WorkspaceException {
         long start = System.nanoTime();
         authority.run();
         WorkerRuntime runtime = current.get();
@@ -83,12 +92,12 @@ public final class WorkerIsolation {
         if (!validDigest(hash)) {
             throw new WorkspaceException(ISOLATION_UNAVAILABLE);
         }
-        Session session = new Session(runtime, hash, resources, budget, authority, start);
+        Session session = new Session(runtime, hash, resources, budget, authority, start, plan);
         // 空白编译单元占一个字节，最小输入预算也可执行正对照
         ByteBuffer bytes = UTF_8.encode(" ");
         String probeId = CanonicalJson.hash(List.of("worker-probe", UUID.randomUUID().toString()));
-        Module probe = Module.feign(UUID.randomUUID(), "module_" + probeId,
-                List.of(new Slot("file_" + probeId, "JAVA", bytes)));
+        Module probe = Module.prismLink(UUID.randomUUID(), "module_" + probeId,
+                List.of(new Slot("file_" + probeId, "JAVA", bytes)), plan);
         try {
             session.transfer(probe, () -> {});
         } catch (TaskException failure) {
@@ -105,6 +114,7 @@ public final class WorkerIsolation {
      */
     public final class Session {
 
+        private final AnalysisPlan plan;
         private final WorkerRuntime runtime;
         private final String hash;
         private final ExecutionResources resources;
@@ -115,13 +125,18 @@ public final class WorkerIsolation {
         private long logBytes;
 
         private Session(WorkerRuntime runtime, String hash, ExecutionResources resources,
-                        TaskBudget budget, Runnable authority, long start) {
+                        TaskBudget budget, Runnable authority, long start, AnalysisPlan plan) {
+            this.plan = plan;
             this.runtime = runtime;
             this.hash = hash;
             this.resources = resources;
             this.budget = budget;
             this.authority = authority;
             deadline = start + TimeUnit.MILLISECONDS.toNanos(budget.limit(TASK_MILLIS));
+        }
+
+        public AnalysisPlan plan() {
+            return plan;
         }
 
         /**
@@ -180,6 +195,9 @@ public final class WorkerIsolation {
             };
             try {
                 check.run();
+                if (module.capability() != null || !plan.versions().equals(module.plan().versions())) {
+                    throw new TaskException(PROTOCOL_ERROR);
+                }
                 long moduleLimit = TimeUnit.MILLISECONDS.toNanos(budget.limit(MODULE_MILLIS));
                 long nanos = Math.min(deadline - System.nanoTime(), moduleLimit);
                 Delivery delivery = runner.execute(hash, resources, budget, module, check, nanos,

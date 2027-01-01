@@ -11,6 +11,7 @@ import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.corpus.E01Corpus;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.WorkerProcess;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.isolation.WorkerIsolation;
 import io.foliumprism.execution.policy.ExecutionPolicy;
@@ -87,9 +88,9 @@ public final class WorkerTrial {
     public static void main(String[] args) throws Exception {
         Path worker = Path.of(args[0]);
         String hash = args[1];
-        Module module = new Module(UUID.randomUUID(), "module_" + "1".repeat(64), List.of(
+        Module module = Module.prismLink(UUID.randomUUID(), "module_" + "1".repeat(64), List.of(
                 new Slot("file_" + "2".repeat(64), "JAVA", UTF_8.encode("class Input {} // 仅作数据")),
-                new Slot("file_" + "3".repeat(64), "YAML", UTF_8.encode("token: synthetic_secret"))));
+                new Slot("file_" + "3".repeat(64), "YAML", UTF_8.encode("token: synthetic_secret"))), AnalysisPlan.forTask(false));
         ExecutionResources host = new ExecutionResources(ExecutionPolicy.defaults());
         try (host) {
             WorkerIsolation isolation = WorkerIsolation.installed();

@@ -189,7 +189,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
                 }
             }
             String moduleId = identities.getFirst().moduleId();
-            Module module = identify ? Module.feign(runId, moduleId, slots) : new Module(runId, moduleId, slots);
+            Module module = Module.prismLink(runId, moduleId, slots, workspace.session().plan());
             Delivery result = workspace.session().analyze(module, this::checkTransfer, this::reserve);
             if (!result.projections().keySet().equals(configs.keySet()) || !result.javaFacts().keySet().equals(sources)
                     || sources.stream().anyMatch(javaFacts::containsKey)) {

@@ -5,6 +5,7 @@ import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.platform.macos.MacOsWorker;
 import io.foliumprism.execution.policy.ExecutionPolicy;
@@ -31,7 +32,7 @@ class WorkerIsolationTest {
 
     private WorkerRuntime runtime(String version) {
         return new WorkerRuntime("Mac OS X", version, "aarch64", Runtime.Version.parse("21.0.11+1"),
-                WorkerProtocol.VERSION, MacOsWorker.POLICY);
+                WorkerProtocol.PRISM_LINK_VERSION, MacOsWorker.POLICY);
     }
 
     @Test
@@ -151,6 +152,25 @@ class WorkerIsolationTest {
             assertEquals(RESOURCE_LIMIT, assertThrows(TaskException.class,
                     () -> session.transfer(sample.get(), () -> {})).code());
             assertEquals(List.of(2L, 1L, 0L), limits);
+        }
+    }
+
+    @Test
+    void changingThePlanOrDowngradingAfterPreflightStopsTheSessionBeforeAnotherLaunch() throws Exception {
+        List<Module> launched = new ArrayList<>();
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> launched.add(module));
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
+            for (boolean legacy : List.of(true, false)) {
+                WorkerIsolation.Session session = gate.open(resources, TaskBudget.defaults(), () -> {});
+                Module probe = launched.getLast();
+                int before = launched.size();
+                Module changed = legacy ? new Module(probe.task(), probe.moduleId(), probe.slots())
+                        : Module.prismLink(probe.task(), probe.moduleId(), probe.slots(), AnalysisPlan.forTask(true));
+                assertEquals(TaskCode.PROTOCOL_ERROR,
+                        assertThrows(TaskException.class, () -> session.transfer(changed, () -> {})).code());
+                assertEquals(TaskCode.PROTOCOL_ERROR, assertThrows(TaskException.class, session::check).code());
+                assertEquals(before, launched.size());
+            }
         }
     }
 

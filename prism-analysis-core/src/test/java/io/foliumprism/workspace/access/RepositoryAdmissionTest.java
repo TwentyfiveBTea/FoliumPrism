@@ -93,8 +93,8 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
             throws WorkspaceException {
         WorkspaceRequest request = WorkspaceRequest.create(directory, List.of(roots), null, List.of());
         DiscoveryPolicy policy = new DiscoveryPolicy(Set.of(roots), Set.of());
-        return new DiscoveryPlan(requestIntent, (resources, check) -> WorkspaceDiscovery.preflight(
-                request, policy, requestIntent.budget(), out, resources, gate, check, FileAccessProvider::current));
+        return new DiscoveryPlan(requestIntent, (resources, check, scope) -> WorkspaceDiscovery.preflight(
+                request, policy, requestIntent.budget(), out, resources, gate, check, FileAccessProvider::current, scope));
     }
 
     @Test
@@ -152,9 +152,9 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
         WorkerIsolation gate = IsolationFixture.create((module, check) -> check.run());
         WorkspaceRequest request = WorkspaceRequest.create(directory, List.of(), yaml, List.of("orders"));
         DiscoveryPolicy policy = new DiscoveryPolicy(Set.of(input), Set.of(), yaml);
-        DiscoveryPlan plan = new DiscoveryPlan(intent, (resources, check) ->
+        DiscoveryPlan plan = new DiscoveryPlan(intent, (resources, check, scope) ->
                 WorkspaceDiscovery.preflight(request, policy, intent.budget(), out, resources, gate, check,
-                        FileAccessProvider::current));
+                        FileAccessProvider::current, scope));
         try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
             WorkspaceException failure = assertThrows(WorkspaceException.class, () -> tasks.startProject(plan, registry));
             assertEquals(INVALID_INPUT, failure.reason());
@@ -181,7 +181,11 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
             }
         };
         AtomicInteger launches = new AtomicInteger();
-        WorkerIsolation gate = IsolationFixture.create((module, check) -> launches.incrementAndGet());
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> {
+            assertNull(module.capability());
+            assertEquals(Set.of("CONFIG", "JAVA", "SPRING_MVC", "OPEN_FEIGN"), module.plan().enabled());
+            launches.incrementAndGet();
+        });
         try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults());
              TaskCoordinator tasks = new TaskCoordinator(source, resources)) {
             InputTask task = tasks.startProject(plan(gate, input, other), registry);
@@ -359,6 +363,10 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
             assertEquals(SUCCEEDED, receipt.state());
             assertEquals(TaskStage.PARSE, receipt.stage());
             assertEquals(3, delivered.size());
+            for (Module module : delivered) {
+                assertNull(module.capability());
+                assertTrue(module.plan().enabled().isEmpty());
+            }
             assertNotEquals(task.id(), delivered.getFirst().task());
             assertNotEquals(delivered.get(1).moduleId(), delivered.get(2).moduleId());
             List<String> expected = tasks.inputResult(workspace, task.id()).orElseThrow().files().stream()
@@ -399,8 +407,8 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
             assertEquals(2, attempts.get());
             WorkspaceRequest request = WorkspaceRequest.create(directory, List.of(other), null, List.of());
             DiscoveryPolicy policy = new DiscoveryPolicy(Set.of(input), Set.of());
-            DiscoveryPlan denied = new DiscoveryPlan(intent, (resources, check) ->
-                    WorkspaceDiscovery.preflight(request, policy, intent.budget(), out, resources, broken, check, FileAccessProvider::current));
+            DiscoveryPlan denied = new DiscoveryPlan(intent, (resources, check, scope) ->
+                    WorkspaceDiscovery.preflight(request, policy, intent.budget(), out, resources, broken, check, FileAccessProvider::current, scope));
             assertEquals(DENIED, assertThrows(WorkspaceException.class, () -> tasks.startInput(denied, registry)).reason());
             assertEquals(2, attempts.get());
         }
