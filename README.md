@@ -1,6 +1,6 @@
 # FoliumPrism
 
-面向 Spring 生态的静态语义分析工具。当前 CLI 仅提供构建和依赖自检，使用内置 Java 样例验证独立 JDT 进程。Core 已提供授权清单、工程识别、受限配置提取、模块内 Java 静态调用分析和 Spring MVC 端点目录，CLI 暂不接受项目路径。
+面向 Spring 生态的静态语义分析工具。当前 CLI 仅提供构建和依赖自检，使用内置 Java 样例验证独立 JDT 进程。Core 已提供授权清单、工程识别、受限配置提取、模块内 Java 静态调用分析、Spring MVC 端点目录和直接 OpenFeign 请求的跨仓匹配，CLI 暂不接受项目路径。
 
 ## 构建与自检
 
@@ -26,8 +26,8 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ## 模块与验证范围
 
-- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算、工程归属、服务身份、Java 事实核验、MVC 目录、任务编排及内存语义图，并提供 Java 自检入口，启动独立 JVM 并校验结果。
-- `prism-analysis-worker` 保留内置 JDT 自检入口，另在受限进程内核验输入、提取配置、解析同模块 Java 源码及定位直接 MVC 注解。
+- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算、工程归属、服务身份、Java 事实核验、MVC 目录、Feign 请求及服务和端点判定、任务编排及内存语义图，并提供 Java 自检入口，启动独立 JVM 并校验结果。
+- `prism-analysis-worker` 保留内置 JDT 自检入口，另在受限进程内核验输入、提取配置、解析同模块 Java 源码及定位直接 MVC 和 OpenFeign 注解。
 - `prism-analysis-cli` 通过 picocli 调用 Core，组装 `target/probe/lib/` 和 `target/probe/worker/lib/` 两组原始 JAR。自检时请保留两者的相对位置，只运行自己构建的受信产物。
 
 `verify` 会核对两个目录的文件及其内容，并从独立进程执行命令行和 Java 调用测试。使用 `--help` 查看参数。自检只验证工程连通性与样例行为。当前分装没有绑定受限分析应用，不能用来分析真实仓库。
@@ -40,7 +40,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 ./mvnw -B -ntp -pl prism-analysis-core '-Dtest=E01*Test' test
 ```
 
-这些测试只使用自带材料。CLI 和 SDK 仍只支持自检，Feign 与 MVC 跨仓匹配留待后续实现。
+这些测试只使用自带材料。CLI 和 SDK 仍只支持自检。[受限跨仓验证](#openfeign-跨仓匹配)另在 macOS 临时签名应用中运行。
 
 ### 分析任务控制
 
@@ -122,7 +122,7 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 - [分析准入检查](prism-analysis-core/src/main/java/io/foliumprism/execution/isolation/WorkerIsolation.java)适用于 `analyze` 及其内部扫描、分析重试、指定来源的 `doctor`、`workspace init` 及片段回源。先核对当次授权、在途额度、系统和 JDK 系列、协议、策略及宿主构建时绑定的应用摘要。再用受控输入完成受限启动、握手、往返与回收，成功后才创建文件访问器。分析隔离预检失败不探测目标，不降级为清单。
 - [macOS 启动器](prism-analysis-core/src/main/java/io/foliumprism/execution/platform/macos/MacOsWorker.java)只选择与宿主分装的固定应用，在启动前和输入交付前分别核对包与运行进程。辅助程序清空环境、关闭多余句柄、核验沙盒、设置资源限制，使用包内运行时从 JNI 启动固定入口。普通 JVM 和实验策略不能替代这一过程。
-- [输入交付](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)复核授权、物理根和固定字节后按模块分配只读槽位。[Core](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/WorkerProtocol.java) 和 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/protocol/WorkerMain.java) 使用独立的 `worker_protocol=1`，在专有管道传输有界 JSONL。每块最多 96 KiB 原始字节，单文件可跨多帧。序号、身份、长度、摘要、封口、结果位置、尾帧和正常退出均须核验。普通输入任务只核验槽位，工程预检和模块分析协商 `MVC_V1`，同一次交接返回配置、Java 事实及直接 MVC 注解坐标。`PROJECT_V1`（配置与 Java）和 `CONFIG_V1`（仅配置）保留原有响应格式。
+- [输入交付](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)复核授权、物理根和固定字节后按模块分配只读槽位。[Core](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/WorkerProtocol.java) 和 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/protocol/WorkerMain.java) 使用独立的 `worker_protocol=1`，在专有管道传输有界 JSONL。每块最多 96 KiB 原始字节，单文件可跨多帧。序号、身份、长度、摘要、封口、结果位置、尾帧和正常退出均须核验。普通输入任务只核验槽位，工程预检和模块分析协商 `FEIGN_V1`，同一次交接返回配置、Java 事实及直接 MVC 与 Feign 注解坐标。`MVC_V1`（旧版 MVC）、`PROJECT_V1`（配置与 Java）和 `CONFIG_V1`（仅配置）保留原有响应格式。
 - [进程监督](prism-analysis-core/src/main/java/io/foliumprism/execution/WorkerProcess.java)在预检和模块处理之间共用一个进程名额，与扫描许可分开。使用两条短期平台线程处理协议和错误流。任务总时限包括预检和排队，预检与各模块共享日志上限。撤权、超时、崩溃或协议异常均停止交付。回收超时保留相关额度，重试须重新准入和固定输入。
 
 当前策略 `macos-app-sandbox-v3` 不为 Worker 分配可写的任务临时区。JVM 堆、直接内存、元空间分别限制为 512、128、128 MiB。宿主在放行管道前取首个 RSS 样本，之后循环检查直至进程退出，每轮最多等待 20 ms。1 GiB 等值允许，首次观测超额或确认 JVM 内存耗尽时终止并返回 `RESOURCE_LIMIT`，监测失效返回 `UNSUPPORTED`。采样可能漏掉短时峰值。已有有效样本后内核若明确报告进程消失，宿主最多等 20 ms 确认退出，仍核对退出码及协议完整性。
@@ -221,7 +221,7 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 
 步骤 10 在 `startProject` 完成后，通过 [ProjectIndex](prism-analysis-core/src/main/java/io/foliumprism/workspace/project/ProjectIndex.java) 的 `endpoints()` 读取[当前版本的端点目录](prism-analysis-core/src/main/java/io/foliumprism/workspace/project/EndpointCatalog.java)。`list(serviceId)` 包括无调用、重复和未确定的端点。比如按服务稳定标识、`HttpMethods.of("GET")` 和 `List.of("products", "{}")` 调用 `find`，可找到 `GET /products/{sku}`，还可附加已知条件。查询按声明的完整方法集合和路径段精确比较。用 `HANDLED_BY` 双向查询处理方法，`sources` 回查声明、注解、导入和常量证据。
 
-- [语言进程](prism-analysis-worker/src/main/java/io/foliumprism/worker/java/MvcAnnotations.java)仅识别以全限定名或唯一显式导入直接声明的 `Controller`、`RestController`、`RequestMapping`、`GetMapping` 和 `PostMapping`。这是语法及导入证据，不代表框架类型已绑定或应用运行时已注册。组件名不作为路径。暂不展开继承、自定义组合注解、请求响应模型或 Feign 跨仓匹配。
+- [语言进程](prism-analysis-worker/src/main/java/io/foliumprism/worker/java/MvcAnnotations.java)仅识别以全限定名或唯一显式导入直接声明的 `Controller`、`RestController`、`RequestMapping`、`GetMapping`、`PostMapping`、`PutMapping`、`DeleteMapping` 和 `PatchMapping`。这是语法及导入证据，不代表框架类型已绑定或应用运行时已注册。组件名不作为路径。暂不展开继承、自定义组合注解或请求响应模型。
 - [宿主](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/MvcReceipt.java)按原文核验注解和属性位置。支持字面量、可追溯的同文件字符串常量和拼接。类前缀与方法路径按声明顺序组合，仅归一完整单段变量名。保留大小写、内部重复斜杠、尾斜杠和百分号编码。
 - 区分明确方法集合、未限定和未知。保留参数、请求头、消费及生成媒体条件。敏感值不公开，动态表达式和不支持的路径保留未知原因。同服务不同方法声明的已知映射完全重复时保留各项并标记冲突。
 
@@ -231,6 +231,24 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 ./mvnw -B -ntp -pl prism-analysis-worker '-Dtest=Mvc*Test,Java*Test,WorkerMainTest' test
 ./mvnw -B -ntp -pl prism-analysis-core '-Dtest=Mvc*Test,EntityTest,EndpointCatalogTest,JavaFactsTest,WorkerProtocolTest,JavaReceiptTest' test
 ```
+
+### OpenFeign 跨仓匹配
+
+步骤 11 通过 `TaskCoordinator.startProject` 建立当前授权范围的内存图。选中多个仓库时，Java 名称解析仍限于各自模块。[客户端提取](prism-analysis-core/src/main/java/io/foliumprism/workspace/project/FeignSemantics.java)识别直接标注 `@FeignClient` 的接口及其直接声明的抽象映射方法。没有调用点也保留请求契约。
+
+- 识别 `name`、`value`、`contextId`、`path` 和 `url`。上下文标识不参与服务选择。固定直连和未解地址都停止本地匹配。结果不保留地址原文或占位符默认值。
+- 两端支持五种快捷注解和 `RequestMapping` 显式的 GET、HEAD、POST、PUT、PATCH、DELETE、OPTIONS、TRACE。按默认 Spring MVC 契约，Feign 省略方法时采用 GET，MVC 未限定方法时保留 ANY。未解枚举和当前无法确定版本支持的 QUERY 保留未知。多路径和多方法请求保留声明及不确定性。
+- [服务及端点判定](prism-analysis-core/src/main/java/io/foliumprism/workspace/project/FeignResolver.java)先在同一环境按人工绑定或应用名定位服务，再比较完整模板、方法、参数、请求头及媒体条件。缺少决定性条件时即使只有一个可见目标也保留候选。重复映射保留冲突，排除项仅在判定中可查。
+- 使用 `projectResult` 的 `graph()`，从调用点按 `JAVA_CALL → DECLARES_REQUEST → HTTP_MATCH → HANDLED_BY` 查到处理方法。请求的 `TARGET_SERVICE` 指向目标服务。用 `incoming` 反查，继续沿 `CONTAINS` 回到调用者。用 `decisions` 读取状态、选项及原因，用 `sources` 查证据。重建时按本次输入重新匹配，既有图保持不变。
+
+这些关系只反映静态源码。暂不展开继承接口、定制 Contract、网关转发、重试或降级。正则、复杂通配及动态表达式保留未知，不访问注册中心或发起请求。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-worker '-Dtest=Feign*Test,Mvc*Test,Java*Test,WorkerMainTest' test
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=Feign*Test,HttpMatcherTest,EndpointCatalogTest,Mvc*Test,WorkerProtocolTest' test
+```
+
+运行完整构建后按[隔离复验说明](#worker-隔离与仓库准入)运行本机对照。[验收脚本](prism-analysis-worker/src/test/native/macos/verify.py)在宿主进程外读取冻结答案，核对 E01 的 28 个 F 用例及基准证据。八种方法共用同一路径的附加用例单独验证。
 
 ### Core 包结构
 
@@ -257,7 +275,7 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 | `resolution`、`resolution.enums` | 单值判定、候选合并和排除依据 | `Decision`、`Option`、`State`、`Verdict` |
 | `workspace.configuration` | 路径和外置描述的归一化、仓库选择 | `WorkspaceRequest`、`WorkspaceDescription`、`Repository`、`WorkspaceYaml` |
 | `workspace.access` | 授权和输出预检、只读发现、会话登记及输入复核 | `DiscoveryPlan`、`InventoryAdmission`、`GuardedFileAccess`、`WorkspaceDiscovery`、`OutputPlan`、`WorkspaceAccess`、`SecureFileAccess`、`WorkspaceRegistry`、`InputPlan`、`InputFreeze`、`ProjectInput` |
-| `workspace.project` | 工程归属、模块可见源码、服务名称依据和同名候选 | `ProjectIndex`、`ServiceIdentity` |
+| `workspace.project` | 工程归属、可见源码、服务身份、MVC 目录与 Feign 跨仓判定 | `ProjectIndex`、`ServiceIdentity`、`EndpointCatalog`、`FeignResolver` |
 | `workspace.input` | 输入清单、文件指纹和位置验证 | `InputManifest`、`FileFingerprint`、`SourceText` |
 | `workspace.git` | 受控的仓库版本与变更核验 | `GitState`、`GitInspection` |
 | `workspace.discovery` | 文件清单、覆盖缺口、统计和发现预算 | `DiscoveryInventory`、`DiscoveryResult` |
