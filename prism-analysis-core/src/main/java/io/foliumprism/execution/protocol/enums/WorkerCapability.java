@@ -1,7 +1,11 @@
 package io.foliumprism.execution.protocol.enums;
 
+import io.foliumprism.execution.capability.AnalysisPlan;
+
+import java.util.Set;
+
 /**
- * 一次交接只协商一项能力。较新的返回字段不得混入旧能力的封闭响应集合
+ * 旧 worker_protocol=1 专用的兼容组合。新能力只在 PrismLink 中注册
  */
 public enum WorkerCapability {
 
@@ -28,5 +32,18 @@ public enum WorkerCapability {
     /**
      * 同时交付配置、Java、服务端映射和直接 Feign 客户端声明
      */
-    FEIGN_V1
+    FEIGN_V1;
+
+    /**
+     * 仅恢复旧请求允许的提取范围。旧版握手、注解白名单和结束帧仍单独核验
+     */
+    public AnalysisPlan plan() {
+        return AnalysisPlan.request(switch (this) {
+            case VERIFY_INPUT -> Set.of();
+            case CONFIG_V1 -> Set.of("CONFIG");
+            case PROJECT_V1 -> Set.of("CONFIG", "JAVA");
+            case MVC_V1 -> Set.of("CONFIG", "SPRING_MVC");
+            case FEIGN_V1 -> Set.of("CONFIG", "SPRING_MVC", "OPEN_FEIGN");
+        });
+    }
 }
