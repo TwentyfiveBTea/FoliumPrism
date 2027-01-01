@@ -172,6 +172,14 @@ public final class Entity implements Fact {
         return attributes.get("controller_id");
     }
 
+    public String stereotype() {
+        return attributes.get("stereotype");
+    }
+
+    public String targetRef() {
+        return attributes.get("target_ref");
+    }
+
     public String nameRef() {
         return attributes.get("name_ref");
     }

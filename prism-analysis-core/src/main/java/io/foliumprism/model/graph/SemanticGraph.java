@@ -16,6 +16,7 @@ import io.foliumprism.resolution.Decision;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -42,6 +43,7 @@ public final class SemanticGraph {
 
     private final ModelVersion version;
     private final List<ModelDiagnostic> diagnostics = new ArrayList<>();
+    private final Map<String, List<SemanticRecord>> diagnosticsBySubject = new HashMap<>();
     private final Map<TaskCode, Integer> diagnosticCounts = new EnumMap<>(TaskCode.class);
     private final Map<String, SemanticRecord> records;
     private final Map<RecordType, List<SemanticRecord>> types = new EnumMap<>(RecordType.class);
@@ -91,6 +93,7 @@ public final class SemanticGraph {
             } else if (record.fact() instanceof SourceEvidence evidence) {
                 add(evidenceByOwner, evidence.ownerId(), record);
             } else if (record.fact() instanceof ModelDiagnostic diagnostic) {
+                add(diagnosticsBySubject, diagnostic.subjectId(), record);
                 diagnosticCounts.merge(diagnostic.code(), 1, Integer::sum);
                 if (diagnostics.size() < budget.limit(ResourceLimit.DIAGNOSTICS)) {
                     diagnostics.add(diagnostic);
@@ -127,15 +130,25 @@ public final class SemanticGraph {
         return types.getOrDefault(type, List.of()).size();
     }
 
+    /**
+     * 查询只读索引视图。建图完成后不再写入，续查无需复制整组记录
+     */
     public List<SemanticRecord> records(RecordType type) {
-        return List.copyOf(types.getOrDefault(type, List.of()));
+        return Collections.unmodifiableList(types.getOrDefault(type, List.of()));
     }
 
     /**
      * 按任务展示额度返回稳定顺序的诊断，完整记录仍参与修订和索引
      */
     public List<ModelDiagnostic> diagnostics() {
-        return List.copyOf(diagnostics);
+        return Collections.unmodifiableList(diagnostics);
+    }
+
+    /**
+     * 按主体查找本版全部诊断记录，受建图总记录预算约束，独立于任务诊断摘要的展示上限
+     */
+    public List<SemanticRecord> diagnosticsFor(String subjectId) {
+        return Collections.unmodifiableList(diagnosticsBySubject.getOrDefault(subjectId, List.of()));
     }
 
     public Map<TaskCode, Integer> diagnosticCounts() {
@@ -146,29 +159,29 @@ public final class SemanticGraph {
      * 查询在声明、调用点或其他事实本身定位的直接证据，与推导实际使用的来源分开
      */
     public List<SemanticRecord> evidenceFor(String ownerId) {
-        return List.copyOf(evidenceByOwner.getOrDefault(ownerId, List.of()));
+        return Collections.unmodifiableList(evidenceByOwner.getOrDefault(ownerId, List.of()));
     }
 
     public List<Relation> outgoing(String id, RelationKind kind) {
-        return List.copyOf(outgoing.getOrDefault(new Link(id, kind), List.of()));
+        return Collections.unmodifiableList(outgoing.getOrDefault(new Link(id, kind), List.of()));
     }
 
     public List<Relation> incoming(String id, RelationKind kind) {
-        return List.copyOf(incoming.getOrDefault(new Link(id, kind), List.of()));
+        return Collections.unmodifiableList(incoming.getOrDefault(new Link(id, kind), List.of()));
     }
 
     /**
      * 无边时依然能获取未解引用和排除理由
      */
     public List<Decision> decisions(String subjectId, RelationKind predicate) {
-        return List.copyOf(decisions.getOrDefault(new Link(subjectId, predicate), List.of()));
+        return Collections.unmodifiableList(decisions.getOrDefault(new Link(subjectId, predicate), List.of()));
     }
 
     /**
      * 只返回实际使用指定维度的直接依赖者，不进行增量重算
      */
     public List<SemanticRecord> dependents(String id, Dimension dimension) {
-        return List.copyOf(dependents.getOrDefault(new Input(id, dimension), List.of()));
+        return Collections.unmodifiableList(dependents.getOrDefault(new Input(id, dimension), List.of()));
     }
 
     /**
