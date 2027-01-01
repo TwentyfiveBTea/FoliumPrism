@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.LongPredicate;
 import java.util.function.UnaryOperator;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -244,6 +245,51 @@ class WorkerProtocolTest {
                         () -> config(line, field, UnaryOperator.identity(), small)).code());
             }
         }
+    }
+
+    @Test
+    void validatesProjectFramesAndAccountsForEveryJavaDeclarationBeforeRetention() throws IOException {
+        WorkerProtocol.Delivery delivered = project(UnaryOperator.identity(), bytes -> true);
+        assertTrue(delivered.projections().isEmpty());
+        assertEquals("A", delivered.javaFacts().get(FILE).declarations().getFirst().name());
+        assertEquals(TaskCode.RESOURCE_LIMIT, assertThrows(WorkerException.class,
+                () -> project(UnaryOperator.identity(), bytes -> false)).code());
+        for (String[] mutation : List.of(new String[]{"\"name\":\"A\"", "\"name\":\"B\""},
+                new String[]{"\"kind\":\"TYPE\"", "\"kind\":\"OTHER\""},
+                new String[]{"\"binding\":\"VERIFIED\"", "\"binding\":\"OTHER\""},
+                new String[]{"\"end\":7", "\"end\":100"},
+                new String[]{"\"slot\":1", "\"slot\":2"},
+                new String[]{"\"declarations\":1", "\"declarations\":0"},
+                new String[]{"\"diagnostics\":[]", "\"diagnostics\":[\"OTHER\"]"},
+                new String[]{"\"start\":6", "\"start\":6,\"text\":\"hidden\""})) {
+            assertThrows(IOException.class, () -> project(s -> s.replace(mutation[0], mutation[1]), bytes -> true));
+        }
+    }
+
+    private WorkerProtocol.Delivery project(UnaryOperator<String> change, LongPredicate reserve) throws IOException {
+        String source = "class A {}";
+        ByteArrayOutputStream requests = new ByteArrayOutputStream();
+        Module module = Module.project(UUID.randomUUID(), MODULE, List.of(new Slot(FILE, "JAVA", UTF_8.encode(source))));
+        InputStream input = new Peer(source, UnaryOperator.identity()) {
+
+            @Override
+            String responses() {
+                String hello = requests.toString(UTF_8);
+                String ready = Peer.response(hello, 1, "READY", Map.of("worker_protocol", 1,
+                        "capability", "PROJECT_V1", "java", Runtime.version().toString()));
+                Map<String, Object> item = new TreeMap<>(Map.of("slot", 1, "file", FILE, "code", "JAVA_DECLARATION",
+                        "name", "A", "kind", "TYPE", "binding", "VERIFIED", "signature", List.of(),
+                        "owner", "<default>", "start", 6, "end", 7));
+                item.put("evidence", List.of(6, 7));
+                String facts = change.apply(Peer.response(hello, 2, "FACT", item)
+                        + Peer.response(hello, 3, "FACT", Map.of("slot", 1, "file", FILE, "code", "JAVA_END",
+                        "declarations", 1, "calls", 0, "diagnostics", List.of())));
+                return ready + facts + Peer.response(hello, 4, "PROGRESS", Map.of("completed", 1))
+                        + Peer.response(hello, 5, "DONE", Map.of("facts", 2, "problems", 0,
+                        "sha256", CanonicalJson.raw(UTF_8.encode(facts))));
+            }
+        };
+        return WorkerProtocol.analyze(module, input, requests, () -> {}, TaskBudget.defaults(), reserve);
     }
 
     private FileFingerprint config(String source, Map<String, Object> field, UnaryOperator<String> change)

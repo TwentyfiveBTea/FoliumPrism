@@ -5,6 +5,7 @@ import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.identity.CanonicalJson;
 import io.foliumprism.workspace.input.FileFingerprint;
+import io.foliumprism.workspace.input.JavaFacts;
 import io.foliumprism.workspace.input.SourceText;
 
 import java.io.BufferedInputStream;
@@ -46,6 +47,8 @@ public final class WorkerProtocol {
 
     // 字段、位置与集合项的保留开销，公开字符串另按 UTF-16 上界计费
     private static final long FIELD_OVERHEAD_BYTES = 256;
+    private static final long JAVA_RECORD_OVERHEAD_BYTES = 512;
+    private static final long JAVA_RETAINED_BYTES_PER_FRAME_BYTE = 8;
 
     /**
      * 分块编码后正好不超过协议的单字符串上限，单位为原始字节
@@ -91,7 +94,15 @@ public final class WorkerProtocol {
     /**
      * 单次交接的完整输入，槽位编号从一开始并严格对应列表顺序
      */
-    public record Module(UUID task, String moduleId, List<Slot> slots, boolean extractConfig) {
+    public record Module(UUID task, String moduleId, List<Slot> slots, boolean extractConfig, boolean extractJava) {
+
+        public static Module project(UUID task, String moduleId, List<Slot> slots) {
+            return new Module(task, moduleId, slots, true, true);
+        }
+
+        public Module(UUID task, String moduleId, List<Slot> slots, boolean extractConfig) {
+            this(task, moduleId, slots, extractConfig, false);
+        }
 
         public Module(UUID task, String moduleId, List<Slot> slots) {
             this(task, moduleId, slots, false);
@@ -99,7 +110,8 @@ public final class WorkerProtocol {
 
         public Module {
             Objects.requireNonNull(task);
-            if (!MODULE.matcher(moduleId).matches() || slots.isEmpty() || slots.size() > FILES.maximum()) {
+            if (extractJava && !extractConfig || !MODULE.matcher(moduleId).matches()
+                    || slots.isEmpty() || slots.size() > FILES.maximum()) {
                 throw new IllegalArgumentException("无效的工作进程模块");
             }
             slots = List.copyOf(slots);
@@ -117,16 +129,21 @@ public final class WorkerProtocol {
     /**
      * 已核验并正常退出的单模块响应，不含通信句柄和私有副本
      */
-    public record Delivery(long logBytes, Map<String, FileFingerprint> projections) {
+    public record Delivery(long logBytes, Map<String, FileFingerprint> projections, Map<String, JavaFacts> javaFacts) {
+
+        public Delivery(long logBytes, Map<String, FileFingerprint> projections) {
+            this(logBytes, projections, Map.of());
+        }
 
         public Delivery {
             projections = Map.copyOf(projections);
+            javaFacts = Map.copyOf(javaFacts);
         }
     }
 
     private WorkerProtocol(Module module, InputStream fromWorker, OutputStream toWorker,
                            Runnable check, TaskBudget budget) {
-        capability = module.extractConfig() ? "CONFIG_V1" : "VERIFY_INPUT";
+        capability = module.extractJava() ? "PROJECT_V1" : module.extractConfig() ? "CONFIG_V1" : "VERIFY_INPUT";
         this.responses = new BufferedInputStream(fromWorker);
         this.requests = toWorker;
         this.check = check;
@@ -171,6 +188,14 @@ public final class WorkerProtocol {
     public static Map<String, FileFingerprint> collect(Module module, InputStream fromWorker, OutputStream toWorker,
                                                         Runnable check, TaskBudget budget, LongPredicate reserve)
             throws IOException {
+        return analyze(module, fromWorker, toWorker, check, budget, reserve).projections();
+    }
+
+    /**
+     * 同模块的 Java 与配置投影一起核验，调用者在监督结束后补记日志字节数
+     */
+    public static Delivery analyze(Module module, InputStream fromWorker, OutputStream toWorker,
+                                   Runnable check, TaskBudget budget, LongPredicate reserve) throws IOException {
         try {
             return new WorkerProtocol(module, fromWorker, toWorker, check, budget).transfer(module.slots, reserve);
         } catch (WorkerException failure) {
@@ -180,7 +205,7 @@ public final class WorkerProtocol {
         }
     }
 
-    private Map<String, FileFingerprint> transfer(List<Slot> slots, LongPredicate reserve) throws IOException {
+    private Delivery transfer(List<Slot> slots, LongPredicate reserve) throws IOException {
         check.run();
         withinBudget(slots.size() <= budget.limit(FILES));
         int total = 0;
@@ -204,9 +229,9 @@ public final class WorkerProtocol {
         }
         send("SEAL", Map.of("sha256", finish(digest)), null);
         requests.close();
-        Map<String, FileFingerprint> projections = verify(slots, reserve);
+        Delivery delivery = verify(slots, reserve);
         check.run();
-        return projections;
+        return delivery;
     }
 
     /**
@@ -238,25 +263,31 @@ public final class WorkerProtocol {
     }
 
     /**
-     * 每个槽位都要封闭并确认进度。文件级配置缺口可随已封存的模块交付，输入核验失败则拒绝
+     * 每个槽位都要封闭并确认进度。文件级解析缺口可随已封存的模块交付，输入核验失败则拒绝
      */
-    private Map<String, FileFingerprint> verify(List<Slot> slots, LongPredicate reserve) throws IOException {
+    private Delivery verify(List<Slot> slots, LongPredicate reserve) throws IOException {
         long retained = 0;
         MessageDigest digest = digest();
         Map<String, FileFingerprint> projections = new TreeMap<>();
+        Map<String, JavaFacts> files = new TreeMap<>();
         int problems = 0;
         int facts = 0;
-        int declarations = 0;
+        int retainedRecords = 0;
         int index = 0;
         int rejectedInputs = 0;
         for (Slot slot : slots) {
             index++;
             Map<?, ?> frame = receive();
-            boolean config = "CONFIG_V1".equals(capability) && !"JAVA".equals(slot.kind);
+            boolean java = "PROJECT_V1".equals(capability) && "JAVA".equals(slot.kind);
+            boolean config = !"VERIFY_INPUT".equals(capability) && !"JAVA".equals(slot.kind);
             if ("PROBLEM".equals(frame.get("type"))) {
-                // 配置拒绝帧按槽位有界，全部纳入摘要与计数，展示截断由任务回执负责
+                // 文件拒绝帧按槽位有界，全部纳入摘要与计数，展示截断由任务回执负责
                 problems++;
-                if (config && frame.get("reason") instanceof String reason) {
+                if (java) {
+                    expect(frame, "PROBLEM", Map.of("file", slot.fileId, "slot", index,
+                            "code", "JAVA_REJECTED", "reason", "SYNTAX_ERROR"));
+                    files.put(slot.fileId, new JavaFacts(List.of(), List.of(), List.of("SYNTAX_ERROR"), true));
+                } else if (config && frame.get("reason") instanceof String reason) {
                     expect(frame, "PROBLEM", Map.of("file", slot.fileId, "slot", index,
                             "code", "CONFIG_REJECTED", "reason", reason));
                     projections.put(slot.fileId, ConfigReceipt.rejected(reason));
@@ -264,10 +295,39 @@ public final class WorkerProtocol {
                     expect(frame, "PROBLEM", Map.of("file", slot.fileId, "slot", index, "code", "INPUT_REJECTED"));
                     withinBudget(++rejectedInputs <= budget.limit(DIAGNOSTICS));
                 }
+            } else if (java) {
+                JavaReceipt receipt = new JavaReceipt(identity.get("module"), slot);
+                while ("JAVA_DECLARATION".equals(frame.get("code")) || "JAVA_CALL".equals(frame.get("code"))) {
+                    withinBudget(++retainedRecords <= budget.limit(RECORDS));
+                    if (frame.get("targets") instanceof List<?> targets) {
+                        withinBudget(targets.size() <= budget.limit(OPTIONS));
+                    }
+                    // 嵌套列表、坐标、目标引用与解码字符串按规范帧长度保守计费
+                    long bytes = JAVA_RECORD_OVERHEAD_BYTES
+                            + JAVA_RETAINED_BYTES_PER_FRAME_BYTE * CanonicalJson.bytes(frame).length;
+                    withinBudget(budget.fits(MEMORY_BYTES, retained, bytes) && reserve.test(bytes));
+                    retained += bytes;
+                    Map<String, Object> payload = new TreeMap<>();
+                    frame.forEach((key, value) -> payload.put(key.toString(), value));
+                    payload.keySet().removeAll(identity.keySet());
+                    payload.remove("seq");
+                    payload.remove("type");
+                    expect(frame, "FACT", payload);
+                    receipt.accept(payload, index);
+                    update(digest, frame);
+                    facts++;
+                    frame = receive();
+                }
+                JavaFacts parsed = receipt.finish(frame.get("diagnostics"));
+                expect(frame, "FACT", Map.of("file", slot.fileId, "slot", index, "code", "JAVA_END",
+                        "declarations", parsed.declarations().size(), "calls", parsed.calls().size(),
+                        "diagnostics", parsed.diagnostics()));
+                files.put(slot.fileId, parsed);
+                facts++;
             } else if (config) {
                 ConfigReceipt receipt = new ConfigReceipt(slot);
                 while ("CONFIG_FIELD".equals(frame.get("code"))) {
-                    withinBudget(++declarations <= budget.limit(RECORDS));
+                    withinBudget(++retainedRecords <= budget.limit(RECORDS));
                     long bytes = FIELD_OVERHEAD_BYTES;
                     if (frame.get("value") instanceof String value) {
                         bytes += (long) Character.BYTES * value.length();
@@ -294,7 +354,8 @@ public final class WorkerProtocol {
         }
         expect(receive(), "DONE", Map.of("facts", facts, "problems", problems, "sha256", finish(digest)));
         require(responses.read() == -1 && rejectedInputs == 0);
-        return Map.copyOf(projections);
+        JavaReceipt.link(files, check);
+        return new Delivery(0, projections, files);
     }
 
     private static void update(MessageDigest digest, Map<?, ?> frame) {
