@@ -16,8 +16,6 @@ import java.util.TreeMap;
 import java.util.UUID;
 
 import static io.foliumprism.workspace.enums.FingerprintKind.RAW;
-import static io.foliumprism.workspace.enums.Inclusion.GENERATED_JAVA;
-import static io.foliumprism.workspace.enums.Inclusion.JAVA;
 
 /**
  * 仅保留可复核的输入视图和逻辑标识，不持有工作区路径、文件副本或物理身份
@@ -75,7 +73,7 @@ public final class InputManifest {
      * 清单与模块槽位使用同一输入类型。生成源码和普通源码都按 Java 字节处理
      */
     public static String kind(File file) {
-        return file.inclusion() == JAVA || file.inclusion() == GENERATED_JAVA ? "JAVA"
+        return file.inclusion().isJavaSource() ? "JAVA"
                 : file.path().endsWith(".properties") ? "PROPERTIES" : "YAML";
     }
 
@@ -90,7 +88,7 @@ public final class InputManifest {
         }
 
         void add(File file, FileFingerprint fingerprint) {
-            boolean source = file.inclusion() == JAVA || file.inclusion() == GENERATED_JAVA;
+            boolean source = file.inclusion().isJavaSource();
             if (!project.equals(file.project()) || source != (fingerprint.kind() == RAW)) {
                 throw new IllegalArgumentException("文件归属或指纹类型不一致");
             }

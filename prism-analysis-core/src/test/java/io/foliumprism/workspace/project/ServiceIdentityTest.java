@@ -27,6 +27,7 @@ import static io.foliumprism.model.enums.Dimension.LOCATION;
 import static io.foliumprism.model.enums.RecordType.CONFIG;
 import static io.foliumprism.model.enums.RecordType.SERVICE;
 import static io.foliumprism.model.enums.RelationKind.CONFIGURES;
+import static io.foliumprism.workspace.enums.ConfigCoverage.COMPLETE;
 import static io.foliumprism.workspace.enums.ProjectionState.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
@@ -57,8 +58,8 @@ class ServiceIdentityTest {
         SemanticRecord catalog = version.record(new Repository("catalog", "DIRECTORY", null, null));
         SemanticRecord web = version.record(new SourceModule(catalog.id(), "web", List.of("src/main/java")));
         List<SemanticRecord> records = new ArrayList<>(List.of(workspace, repo, module, catalog, web));
-        ServiceIdentity.contribute(version, repo, module, "local", null, true, List.of(), records::add);
-        ServiceIdentity.contribute(version, catalog, web, "local", null, true, List.of(), records::add);
+        ServiceIdentity.contribute(version, repo, module, "local", null, COMPLETE, List.of(), records::add);
+        ServiceIdentity.contribute(version, catalog, web, "local", null, COMPLETE, List.of(), records::add);
         SemanticGraph combined = SemanticGraph.build(version, records, TaskBudget.defaults(), () -> {});
         assertEquals(2, combined.records(SERVICE).size());
         assertEquals(2, combined.diagnosticCounts().get(UNKNOWN_SERVICE));
@@ -98,18 +99,18 @@ class ServiceIdentityTest {
         SemanticRecord catalog = version.record(new Repository("catalog", "DIRECTORY", null, null));
         List<SemanticRecord> records = new ArrayList<>();
         assertThrows(IllegalArgumentException.class, () ->
-                ServiceIdentity.contribute(version, catalog, module, "local", "Shop", true, List.of(), records::add));
+                ServiceIdentity.contribute(version, catalog, module, "local", "Shop", COMPLETE, List.of(), records::add));
         ModelVersion other = new ModelVersion(version.workspace(), "1".repeat(64));
         assertThrows(IllegalArgumentException.class, () ->
-                ServiceIdentity.contribute(other, repo, module, "local", "Shop", true, List.of(), records::add));
+                ServiceIdentity.contribute(other, repo, module, "local", "Shop", COMPLETE, List.of(), records::add));
         assertTrue(records.isEmpty());
     }
 
     @Test
     void conflictingSelectionsForTheSameRepositoryCannotShareAGraph() {
         List<SemanticRecord> records = new ArrayList<>(List.of(workspace, repo, module));
-        ServiceIdentity.contribute(version, repo, module, "local", "Shop", true, List.of(), records::add);
-        ServiceIdentity.contribute(version, repo, module, "local", "Store", true, List.of(), records::add);
+        ServiceIdentity.contribute(version, repo, module, "local", "Shop", COMPLETE, List.of(), records::add);
+        ServiceIdentity.contribute(version, repo, module, "local", "Store", COMPLETE, List.of(), records::add);
         assertThrows(IllegalArgumentException.class, () ->
                 SemanticGraph.build(version, records, TaskBudget.defaults(), () -> {}));
     }
@@ -175,16 +176,42 @@ class ServiceIdentityTest {
         assertEquals(1, conflict.diagnosticCounts().get(UNKNOWN_SERVICE));
         assertEquals(2, conflict.sources(service.id()).size());
 
-        String line = "spring.application.name=Shop";
-        SourceText text = SourceText.decode(UTF_8.encode(line + "\n" + line));
-        SemanticRecord duplicate = file("app.properties", FileFingerprint.project(text, List.of(
-                new Field("spring.application.name", 0, KNOWN, "Shop", 0, 28),
-                new Field("spring.application.name", 1, KNOWN, "Shop", 29, 57))));
+        SemanticRecord duplicate = file("app.properties", duplicateNames());
         SemanticGraph repeated = graph("local", null, List.of(duplicate));
         assertTrue(((Service) repeated.get(service.id()).fact()).names().isEmpty());
         assertEquals(1, repeated.diagnosticCounts().get(BINDING_CONFLICT));
         assertEquals(2, repeated.records(CONFIG).size());
         assertEquals(2, repeated.sources(service.id()).size());
+        for (SemanticRecord owner : repeated.records(CONFIG)) {
+            Configuration config = (Configuration) owner.fact();
+            List<SemanticRecord> sources = repeated.sources(owner.id());
+            assertEquals(1, sources.size());
+            SourceEvidence evidence = (SourceEvidence) sources.getFirst().fact();
+            assertEquals(owner.id(), evidence.ownerId());
+            assertEquals("name", evidence.role());
+            assertEquals(0, evidence.ordinal());
+            assertEquals(config.ordinal() == 0 ? new SourceText.Range(0, 28, 1, 1)
+                    : new SourceText.Range(29, 57, 2, 2), evidence.range());
+        }
+    }
+
+    private FileFingerprint duplicateNames() throws WorkspaceException {
+        String line = "spring.application.name=Shop";
+        SourceText text = SourceText.decode(UTF_8.encode(line + "\n" + line));
+        return FileFingerprint.project(text, List.of(
+                new Field("spring.application.name", 0, KNOWN, "Shop", 0, 28),
+                new Field("spring.application.name", 1, KNOWN, "Shop", 29, 57)));
+    }
+
+    @Test
+    void multipleFieldsForTheSameOwnerAndRoleKeepDistinctEvidenceKeys() throws WorkspaceException {
+        FileFingerprint fingerprint = duplicateNames();
+        String fileId = file("app.properties", fingerprint).id();
+        SourceEvidence first = EvidenceSource.projected(fileId, fingerprint, module.id(), "name", 0);
+        SourceEvidence second = EvidenceSource.projected(fileId, fingerprint, module.id(), "name", 1);
+        assertNotEquals(first.key(), second.key());
+        assertEquals(1, second.ordinal());
+        assertEquals(new SourceText.Range(29, 57, 2, 2), second.range());
     }
 
     @Test
@@ -256,7 +283,7 @@ class ServiceIdentityTest {
                 version.record(new SourceFile(repo.id(), foreign.id(), "app.yml", fingerprint)),
                 file("App.java", FileFingerprint.javaSource(UTF_8.encode("class App {}"))))) {
             assertThrows(IllegalArgumentException.class, () ->
-                    ServiceIdentity.contribute(version, repo, module, "local", null, true, List.of(invalid), records::add));
+                    ServiceIdentity.contribute(version, repo, module, "local", null, COMPLETE, List.of(invalid), records::add));
         }
         assertTrue(records.isEmpty());
     }
@@ -275,7 +302,7 @@ class ServiceIdentityTest {
     private SemanticGraph graph(String environment, String binding, List<SemanticRecord> configs) {
         List<SemanticRecord> records = new ArrayList<>(List.of(workspace, repo, module));
         records.addAll(configs);
-        ServiceIdentity.contribute(version, repo, module, environment, binding, true, configs, records::add);
+        ServiceIdentity.contribute(version, repo, module, environment, binding, COMPLETE, configs, records::add);
         return SemanticGraph.build(version, records, TaskBudget.defaults(), () -> {});
     }
 }

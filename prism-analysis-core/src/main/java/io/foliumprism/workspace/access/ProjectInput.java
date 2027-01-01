@@ -31,7 +31,7 @@ public final class ProjectInput {
     public record Entry(InputManifest.Identity identity, Inclusion inclusion, FileFingerprint fingerprint) {
 
         public boolean javaSource() {
-            return inclusion == Inclusion.JAVA || inclusion == Inclusion.GENERATED_JAVA;
+            return inclusion.isJavaSource();
         }
 
         public String path() {

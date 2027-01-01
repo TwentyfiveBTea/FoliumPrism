@@ -101,7 +101,7 @@ public final class ProjectIndex {
             add.accept(module);
             List<SemanticRecord> configs = files(unit, module, add, progress);
             ServiceIdentity.contribute(version, repository, module, input.environment(), unit.binding(),
-                    unit.coverage().configsComplete(), configs, add);
+                    unit.coverage().configurations(), configs, add);
         }
         progress.module(0);
     }
@@ -147,6 +147,13 @@ public final class ProjectIndex {
             }
         }
         return false;
+    }
+
+    /**
+     * 仅统计已归入模块的源码及配置，工程交付与任务进度使用同一口径
+     */
+    public int ownedFileCount() {
+        return graph.count(RecordType.FILE);
     }
 
     /**

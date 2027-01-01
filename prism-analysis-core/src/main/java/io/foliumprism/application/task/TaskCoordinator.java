@@ -13,7 +13,6 @@ import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.ExecutionResources.Reservation;
 import io.foliumprism.execution.policy.ExecutionPolicy;
-import io.foliumprism.model.enums.RecordType;
 import io.foliumprism.workspace.access.DiscoveryPlan;
 import io.foliumprism.workspace.access.InputPlan;
 import io.foliumprism.workspace.access.WorkspaceDiscovery;
@@ -189,6 +188,9 @@ public final class TaskCoordinator implements AutoCloseable {
         try (Reservation reservation = reserve(previous == null ? plan.task() : previous.request)) {
             Runnable check = guard(plan.task(), revision, reservation);
             WorkspaceDiscovery workspace = plan.prepare(resources, check);
+            if (intent.identify()) {
+                workspace.checkProjectBindings();
+            }
             InputPlan input = workspace.register(intent.registry(), check);
             if (previous != null && (!input.isolated() || !previous.request.equals(input.task()))) {
                 throw new TaskException(INPUT_CHANGED);
@@ -424,6 +426,14 @@ public final class TaskCoordinator implements AutoCloseable {
             private int active;
             private long since;
 
+            @Override
+            public void discovered(int total) {
+                synchronized (TaskCoordinator.this) {
+                    TaskCoordinator.this.check(run);
+                    run.total = total;
+                }
+            }
+
             /**
              * 文件拷贝、版本比对和复读累计在同一仓的模块时限内，不按文件重置
              */
@@ -582,10 +592,12 @@ public final class TaskCoordinator implements AutoCloseable {
                         input.checkBinding();
                         requireBase(run);
                     }
-                    boolean usable = run.projectRequest == null
-                            || project != null && !project.graph().records(RecordType.MODULE).isEmpty();
+                    int usable = prepared.inventory().files().size();
+                    if (run.projectRequest != null) {
+                        usable = project == null ? 0 : project.ownedFileCount();
+                    }
                     run.finishDiscovery(prepared.inventory(), usable);
-                    if (usable) {
+                    if (usable > 0) {
                         run.manifest = prepared.manifest();
                         run.project = project;
                     }

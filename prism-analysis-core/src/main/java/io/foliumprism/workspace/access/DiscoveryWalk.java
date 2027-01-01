@@ -57,12 +57,14 @@ final class DiscoveryWalk {
         for (Path path : source.generated()) {
             directory(path, GENERATED_JAVA);
         }
-        boolean complete = true;
-        for (Path config : repository.configFiles().stream().sorted().toList()) {
-            complete &= configuration(config, repository.defaultCandidates());
-        }
-        if (complete) {
-            inventory.checkedConfigurations();
+        if (!repository.configFiles().isEmpty()) {
+            boolean complete = true;
+            for (Path config : repository.configFiles().stream().sorted().toList()) {
+                complete &= configuration(config, repository.defaultCandidates());
+            }
+            if (complete) {
+                inventory.checkedConfigurations();
+            }
         }
         inventory.check();
         source.root().revalidate(files);
@@ -175,7 +177,7 @@ final class DiscoveryWalk {
         Entry entry = files.lookup(request(path));
         if (entry == null) {
             if (!optional) {
-                inventory.skip(path, MISSING);
+                inventory.missingConfiguration(path);
             }
             return optional;
         } else if (entry.directory()) {

@@ -120,6 +120,13 @@ public final class SemanticGraph {
         return records.get(id);
     }
 
+    /**
+     * 按类型读取已核验的记录数，避免仅为计数复制整份记录列表
+     */
+    public int count(RecordType type) {
+        return types.getOrDefault(type, List.of()).size();
+    }
+
     public List<SemanticRecord> records(RecordType type) {
         return List.copyOf(types.getOrDefault(type, List.of()));
     }

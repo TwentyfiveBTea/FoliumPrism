@@ -1,6 +1,7 @@
 package io.foliumprism.workspace.configuration;
 
 import io.foliumprism.api.task.enums.ResourceLimit;
+import io.foliumprism.model.Service;
 import io.foliumprism.workspace.exception.WorkspaceException;
 
 import java.nio.ByteBuffer;
@@ -27,10 +28,31 @@ final class WorkspaceYaml {
 
     private WorkspaceYaml() {}
 
+    private static Map<String, YamlValue> fields(ByteBuffer bytes) throws WorkspaceException {
+        return YamlValue.read(bytes).fields("config_version", "workspace_id", "name",
+                "dataset", "environment", "repositories", "bindings", "capabilities");
+    }
+
+    /**
+     * 按描述中的原始顺序定位第一个非法选择，排除未选仓库，不回显名称
+     */
+    static WorkspaceException invalidBinding(ByteBuffer bytes, Map<String, String> selected) throws WorkspaceException {
+        YamlValue bindings = fields(bytes).get("bindings");
+        if (bindings != null) {
+            for (YamlValue item : bindings.items()) {
+                Map<String, YamlValue> mapping = item.fields("repo_key", "service_name");
+                String name = selected.get(mapping.get("repo_key").key());
+                if (name != null && !Service.validName(name)) {
+                    return mapping.get("service_name").invalid();
+                }
+            }
+        }
+        return new WorkspaceException(INVALID_INPUT, "bindings", 0, 0);
+    }
+
     static WorkspaceDescription read(ByteBuffer bytes, Path workspace, List<String> selection)
             throws WorkspaceException {
-        Map<String, YamlValue> fields = YamlValue.read(bytes).fields("config_version", "workspace_id", "name",
-                "dataset", "environment", "repositories", "bindings", "capabilities");
+        Map<String, YamlValue> fields = fields(bytes);
         fields.get("config_version").requireVersionOne();
         String id = fields.get("workspace_id").text();
         if (!UUID_V4.matcher(id).matches()) {

@@ -3,6 +3,7 @@ package io.foliumprism.workspace.access;
 import io.foliumprism.api.task.AnalysisRequest;
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.TaskReceipt;
+import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.api.task.enums.TaskStage;
 import io.foliumprism.application.task.ControlledSource;
@@ -26,6 +27,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIf;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.ReadOnlyBufferException;
@@ -35,6 +38,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -53,6 +57,10 @@ import static org.junit.jupiter.api.Assertions.*;
 @EnabledIf("hasFileAccess")
 class RepositoryAdmissionTest extends WorkspaceDirectories {
 
+    private static final long PROJECT_TIMEOUT_MILLIS = 1500;
+    private static final long SYNC_TIMEOUT_SECONDS = 3;
+    private static final long POLL_INTERVAL_MILLIS = 5;
+
     private WorkspaceRegistry registry;
     private OutputPlan out;
     private Path other;
@@ -70,10 +78,88 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
     }
 
     private DiscoveryPlan plan(WorkerIsolation gate, Path... roots) throws WorkspaceException {
+        return plan(intent, gate, roots);
+    }
+
+    private DiscoveryPlan plan(AnalysisRequest requestIntent, WorkerIsolation gate, Path... roots)
+            throws WorkspaceException {
         WorkspaceRequest request = WorkspaceRequest.create(directory, List.of(roots), null, List.of());
         DiscoveryPolicy policy = new DiscoveryPolicy(Set.of(roots), Set.of());
-        return new DiscoveryPlan(intent, (resources, check) ->
-                WorkspaceDiscovery.preflight(request, policy, intent.budget(), out, resources, gate, check, FileAccessProvider::current));
+        return new DiscoveryPlan(requestIntent, (resources, check) -> WorkspaceDiscovery.preflight(
+                request, policy, requestIntent.budget(), out, resources, gate, check, FileAccessProvider::current));
+    }
+
+    @Test
+    void onlyFilesOwnedByAnIdentifiedModuleCanMakeAProjectUsable() throws Exception {
+        Files.delete(java);
+        Files.move(other.resolve("src/main/java"), other.resolve("src/main/unselected"));
+        Files.writeString(Files.createDirectories(other.resolve("src/main/resources")).resolve("application.yml"),
+                "spring.application.name: orphan");
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> check.run());
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            InputTask empty = tasks.startProject(plan(gate, input, other), registry);
+            UUID workspace = empty.request().workspaceId();
+            TaskReceipt receipt = tasks.await(workspace, empty.id());
+            assertEquals(FAILED, receipt.state());
+            assertEquals(TaskCode.NO_USABLE_INPUT, receipt.reason());
+            assertEquals(0, receipt.progress().succeeded());
+            assertEquals(1, receipt.progress().skipped());
+            assertTrue(tasks.inputResult(workspace, empty.id()).isEmpty());
+            assertTrue(tasks.projectResult(workspace, empty.id()).isEmpty());
+            assertEquals(1, tasks.discoveryResult(workspace, empty.id()).orElseThrow().files().size());
+
+            Files.writeString(java, "class A {}");
+            InputTask partial = tasks.startProject(plan(gate, input, other), registry);
+            TaskReceipt result = tasks.await(workspace, partial.id());
+            assertEquals(PARTIAL, result.state());
+            assertEquals(2, result.progress().discovered());
+            assertEquals(1, result.progress().succeeded());
+            assertEquals(1, result.progress().skipped());
+            ProjectIndex index = tasks.projectResult(workspace, partial.id()).orElseThrow();
+            assertEquals(1, index.graph().records(RecordType.FILE).size());
+            assertEquals(1, index.gaps().size());
+        }
+    }
+
+    @Test
+    void projectRejectsOnlyTheSelectedInvalidBindingAtItsOriginalPositionBeforeRegistration() throws Exception {
+        Path yaml = directory.resolve("scope.yaml");
+        String invalid = """
+                config_version: 1
+                workspace_id: "00000000-0000-4000-8000-000000000007"
+                name: sample
+                dataset: main
+                environment: dev
+                repositories:
+                  - {repo_key: orders, root: input, module_key: app, source_root: src/main/java, config_files: []}
+                  - {repo_key: catalog, root: other, module_key: app, source_root: src/main/java, config_files: []}
+                capabilities: [e01.direct]
+                bindings:
+                  - repo_key: catalog
+                    service_name: -ignored
+                  - repo_key: orders
+                    service_name: -private
+                """;
+        Files.writeString(yaml, invalid);
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> check.run());
+        WorkspaceRequest request = WorkspaceRequest.create(directory, List.of(), yaml, List.of("orders"));
+        DiscoveryPolicy policy = new DiscoveryPolicy(Set.of(input), Set.of(), yaml);
+        DiscoveryPlan plan = new DiscoveryPlan(intent, (resources, check) ->
+                WorkspaceDiscovery.preflight(request, policy, intent.budget(), out, resources, gate, check,
+                        FileAccessProvider::current));
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            WorkspaceException failure = assertThrows(WorkspaceException.class, () -> tasks.startProject(plan, registry));
+            assertEquals(INVALID_INPUT, failure.reason());
+            assertEquals("bindings[1].service_name", failure.field());
+            assertEquals(14, failure.line());
+            assertEquals(19, failure.column());
+            assertFalse(failure.toString().contains("-private"));
+            Files.writeString(yaml, invalid.replace("-private", "OrderApp"));
+            InputTask task = tasks.startProject(plan, registry);
+            UUID workspace = task.request().workspaceId();
+            assertEquals(SUCCEEDED, tasks.await(workspace, task.id()).state());
+            assertEquals(1, tasks.projectResult(workspace, task.id()).orElseThrow().services("dev", "OrderApp").size());
+        }
     }
 
     @Test
@@ -268,6 +354,69 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
             UUID workspace = first.request().workspaceId();
             assertEquals(TaskCode.DENIED, tasks.await(workspace, first.id()).reason());
             assertTrue(tasks.inputResult(workspace, first.id()).isEmpty());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void stoppingWhileReacquiringProcessingNeverPublishesTheFrozenInput(boolean cancel) throws Exception {
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ControlledSource holder = new ControlledSource() {
+
+            @Override
+            public Plan discover(Attempt attempt) throws Exception {
+                held.countDown();
+                release.await();
+                return super.discover(attempt);
+            }
+        };
+        CountDownLatch dispatched = new CountDownLatch(1);
+        CompletableFuture<Thread> returning = new CompletableFuture<>();
+        AtomicInteger launches = new AtomicInteger();
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> {
+            if (launches.incrementAndGet() == 2) {
+                dispatched.countDown();
+                held.await();
+                returning.complete(Thread.currentThread());
+            }
+        });
+        TaskBudget budget = cancel ? intent.budget()
+                : intent.budget().with(ResourceLimit.TASK_MILLIS, PROJECT_TIMEOUT_MILLIS);
+        AnalysisRequest request = new AnalysisRequest(UUID.randomUUID(), UUID.randomUUID(), budget);
+        try (ExecutionResources shared = new ExecutionResources(ExecutionPolicy.defaults());
+             TaskCoordinator tasks = new TaskCoordinator(holder, shared)) {
+            InputTask project = tasks.startProject(plan(request, gate, input), registry);
+            UUID workspace = project.request().workspaceId();
+            assertTrue(dispatched.await(SYNC_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            UUID blocker = tasks.start(intent);
+            try {
+                Thread thread = returning.get(SYNC_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                if (cancel) {
+                    // 另一任务独占许可且进程响应已放行，只在主动取消时等待宿主阻塞
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(SYNC_TIMEOUT_SECONDS);
+                    while (thread.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+                        Thread.sleep(POLL_INTERVAL_MILLIS);
+                    }
+                    assertEquals(Thread.State.TIMED_WAITING, thread.getState());
+                    assertEquals(TaskStage.PARSE, tasks.status(workspace, project.id()).stage());
+                    tasks.cancel(workspace, project.id());
+                }
+                TaskReceipt result = tasks.await(workspace, project.id());
+                assertEquals(cancel ? CANCELLED : FAILED, result.state());
+                assertEquals(cancel ? TaskCode.CANCELLED : TaskCode.TIMEOUT, result.reason());
+                assertEquals(1, result.progress().unprocessed());
+                assertFalse(result.progress().stageNanos().containsKey(TaskStage.RESOLVE));
+                assertTrue(tasks.projectResult(workspace, project.id()).isEmpty());
+                assertTrue(tasks.inputResult(workspace, project.id()).isEmpty());
+                assertTrue(tasks.discoveryResult(workspace, project.id()).isEmpty());
+            } finally {
+                release.countDown();
+            }
+            assertEquals(SUCCEEDED, tasks.await(intent.workspaceId(), blocker).state());
+            assertEquals(0, shared.inFlight());
+            InputTask next = tasks.startProject(plan(gate, input), registry);
+            assertEquals(SUCCEEDED, tasks.await(workspace, next.id()).state());
         }
     }
 

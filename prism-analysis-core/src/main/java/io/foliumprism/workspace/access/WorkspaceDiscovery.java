@@ -341,6 +341,16 @@ public final class WorkspaceDiscovery {
         }
     }
 
+    /**
+     * 仅在工程任务中复核已选服务绑定，独立清单与固定输入仍只校验描述格式
+     */
+    public void checkProjectBindings() throws WorkspaceException {
+        if (descriptor != null) {
+            checkAdmission();
+            description.checkProjectBindings(descriptor.snapshot().content());
+        }
+    }
+
     List<Source> sources() {
         return sources;
     }
@@ -378,6 +388,10 @@ public final class WorkspaceDiscovery {
             Source source = sources.get(index);
             Repository repository = source.repository();
             inventory.begin(repository.repoKey(), repository.moduleKey(), repository.sourceRoot());
+            // 明确的空列表无需访问仓库，即使前仓耗尽预算也已确定配置范围
+            if (repository.configFiles().isEmpty()) {
+                inventory.checkedConfigurations();
+            }
             if (source.root() == null) {
                 inventory.skip(null, MISSING);
             } else if (inventory.stopped()) {

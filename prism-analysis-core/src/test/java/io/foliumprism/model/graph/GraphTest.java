@@ -15,6 +15,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.*;
 import static io.foliumprism.model.enums.Dimension.*;
@@ -30,6 +32,59 @@ class GraphTest {
     private final SemanticRecord binding = version.record(SourceEvidence.manual(repo.id(), "binding", 0,
             "orders", "service", version.inputId()));
     private final Service service = new Service(repo.id(), "app", List.of(module.id()), List.of("service"), "test");
+
+    @Test
+    void sealsTheReceiverEvenWhenTheProducerExitsAbnormally() {
+        AtomicReference<Consumer<SemanticRecord>> receiver = new AtomicReference<>();
+        IllegalStateException stopped = new IllegalStateException("停止贡献");
+        assertSame(stopped, assertThrows(IllegalStateException.class, () ->
+                SemanticGraph.assemble(version, add -> {
+                    receiver.set(add);
+                    add.accept(workspace);
+                    throw stopped;
+                }, TaskBudget.defaults(), () -> {}, bytes -> true)));
+        assertThrows(IllegalStateException.class, () -> receiver.get().accept(repo));
+    }
+
+    @Test
+    void aCaughtRejectionStillInvalidatesTheWholeGraph() {
+        TaskBudget limit = TaskBudget.defaults().with(RECORDS, 1);
+        AtomicReference<TaskException> first = new AtomicReference<>();
+        TaskException failure = assertThrows(TaskException.class, () ->
+                SemanticGraph.assemble(version, add -> {
+                    add.accept(workspace);
+                    first.set(assertThrows(TaskException.class, () -> add.accept(repo)));
+                    assertSame(first.get(), assertThrows(TaskException.class, () -> add.accept(workspace)));
+                }, limit, () -> {}, bytes -> true));
+        assertSame(first.get(), failure);
+        assertEquals(TaskCode.RESOURCE_LIMIT, failure.code());
+    }
+
+    @Test
+    void aSuppressedReservationErrorCannotPublishEarlierRecords() {
+        AssertionError stopped = new AssertionError("预留中断");
+        AtomicBoolean reserved = new AtomicBoolean();
+        assertSame(stopped, assertThrows(AssertionError.class, () ->
+                SemanticGraph.assemble(version, add -> {
+                    add.accept(workspace);
+                    assertSame(stopped, assertThrows(AssertionError.class, () -> add.accept(repo)));
+                }, TaskBudget.defaults(), () -> {}, bytes -> {
+                    if (reserved.getAndSet(true)) {
+                        throw stopped;
+                    }
+                    return true;
+                })));
+    }
+
+    @Test
+    void aCaughtInvalidContributionCannotLeaveAPartialGraph() {
+        ModelVersion foreign = new ModelVersion(UUID.randomUUID(), version.inputId());
+        assertThrows(IllegalArgumentException.class, () ->
+                SemanticGraph.assemble(version, add -> {
+                    add.accept(workspace);
+                    assertThrows(IllegalArgumentException.class, () -> add.accept(foreign.record(repo.fact())));
+                }, TaskBudget.defaults(), () -> {}, bytes -> true));
+    }
 
     @Test
     void indexesEachVersionIndependentlyAndNeverOverwritesAConflictingRevision() {

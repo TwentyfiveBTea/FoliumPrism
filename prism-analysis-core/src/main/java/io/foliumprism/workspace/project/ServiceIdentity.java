@@ -6,6 +6,7 @@ import io.foliumprism.model.diagnostic.ModelDiagnostic;
 import io.foliumprism.model.evidence.EvidenceSource;
 import io.foliumprism.model.evidence.SourceEvidence;
 import io.foliumprism.model.relation.Relation;
+import io.foliumprism.workspace.enums.ConfigCoverage;
 import io.foliumprism.workspace.input.FileFingerprint;
 
 import java.util.ArrayList;
@@ -35,7 +36,7 @@ final class ServiceIdentity {
      * 调用方按仓传入同一版本的配置文件，逐条接收贡献并检查预算和取消
      */
     static void contribute(ModelVersion version, SemanticRecord repository, SemanticRecord module,
-                           String environment, String binding, boolean configsComplete, List<SemanticRecord> configs,
+                           String environment, String binding, ConfigCoverage coverage, List<SemanticRecord> configs,
                            Consumer<SemanticRecord> add) {
         if (!version.equals(repository.version()) || !version.equals(module.version())
                 || !(repository.fact() instanceof Repository repo) || !(module.fact() instanceof SourceModule source)
@@ -48,8 +49,8 @@ final class ServiceIdentity {
         List<Basis.Dependency> missing = new ArrayList<>();
         String automatic = null;
         boolean conflict = false;
-        boolean incomplete = !configsComplete;
-        if (!configsComplete) {
+        boolean incomplete = coverage != ConfigCoverage.COMPLETE;
+        if (coverage == ConfigCoverage.MISSING) {
             add.accept(version.record(new ModelDiagnostic(id, MISSING_CONFIG, RESOLVE, 0)));
         }
         for (SemanticRecord record : configs) {
@@ -80,8 +81,9 @@ final class ServiceIdentity {
                 }
                 Configuration config = new Configuration(id, record.id(), field.ordinal(), field.state(),
                         field.publicValue(), List.of());
-                SourceEvidence evidence = EvidenceSource.projected(record.id(), fingerprint,
-                        config.id(version.workspace()), "name", field.ordinal());
+                // 每条配置记录各自拥有一份名称证据，字段在文件中的顺序只用于定位
+                SourceEvidence evidence = EvidenceSource.projected(record.id(), fingerprint, field.ordinal(),
+                        config.id(version.workspace()), "name", 0);
                 inputs.add(configure(version, config, evidence, add));
             }
         }

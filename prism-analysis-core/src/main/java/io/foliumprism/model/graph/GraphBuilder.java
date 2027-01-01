@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongPredicate;
 import java.util.stream.Stream;
 
@@ -39,6 +40,7 @@ final class GraphBuilder {
     private final Runnable check;
     private final Map<String, SemanticRecord> records = new TreeMap<>();
     private final LongPredicate reserve;
+    private final AtomicReference<Throwable> rejection = new AtomicReference<>();
     private boolean sealed;
     private int relations;
     private long bytes;
@@ -50,11 +52,30 @@ final class GraphBuilder {
         this.check = check;
     }
 
+    /**
+     * 接收器只在同步贡献期间开放。保留首次拒绝，防止贡献方捕获异常后继续交付残缺的事实
+     */
     Map<String, SemanticRecord> collect(SemanticGraph.Contributions inputs) {
         checkpoint();
         List<SemanticRecord> decisions = new ArrayList<>();
         Thread owner = Thread.currentThread();
-        inputs.produce(record -> {
+        try {
+            inputs.produce(record -> receive(record, owner, decisions));
+        } finally {
+            sealed = true;
+        }
+        checkRejection();
+        new GraphValidator(records, this::checkpoint).validate();
+        for (SemanticRecord record : decisions) {
+            checkpoint();
+            project(record, (Decision) record.fact());
+        }
+        return records;
+    }
+
+    private void receive(SemanticRecord record, Thread owner, List<SemanticRecord> decisions) {
+        checkRejection();
+        try {
             if (Thread.currentThread() != owner || sealed) {
                 throw new IllegalStateException("只能在本轮收集期间同步提交事实");
             }
@@ -64,14 +85,20 @@ final class GraphBuilder {
             if (add(record) && record.fact() instanceof Decision) {
                 decisions.add(record);
             }
-        });
-        sealed = true;
-        new GraphValidator(records, this::checkpoint).validate();
-        for (SemanticRecord record : decisions) {
-            checkpoint();
-            project(record, (Decision) record.fact());
+        } catch (RuntimeException | Error failure) {
+            rejection.compareAndSet(null, failure);
+            throw failure;
         }
-        return records;
+    }
+
+    private void checkRejection() {
+        Throwable failure = rejection.get();
+        if (failure instanceof RuntimeException exception) {
+            throw exception;
+        }
+        if (failure instanceof Error error) {
+            throw error;
+        }
     }
 
     private boolean add(SemanticRecord record) {

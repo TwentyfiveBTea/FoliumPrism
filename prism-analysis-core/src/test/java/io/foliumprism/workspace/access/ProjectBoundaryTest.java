@@ -74,6 +74,37 @@ class ProjectBoundaryTest extends WorkspaceDirectories {
         assertTrue(index.gaps().containsValue(Set.of(DiscoveryReason.SOURCE_ROOT_MISSING)));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"[]", "[config/not-visited.yml]"})
+    void fileBudgetDoesNotInventAMissingConfiguration(String configs) throws Exception {
+        write(input, "backend/java/A.java");
+        write(input, "backend/java/B.java");
+        Path other = Files.createDirectory(directory.resolve("other"));
+        Path yaml = descriptor(configs);
+        Files.writeString(yaml, Files.readString(yaml).replace("capabilities:", """
+                  - repo_key: products
+                    root: other
+                    module_key: backend
+                    source_root: backend/java
+                    config_files: %s
+                capabilities:""".formatted(configs)));
+        WorkspaceRequest request = WorkspaceRequest.create(directory, List.of(), yaml, List.of());
+        TaskBudget budget = TaskBudget.defaults().with(ResourceLimit.FILES, 1);
+        InputPlan plan = WorkspaceDiscovery.prepare(request, new DiscoveryPolicy(Set.of(input, other), Set.of(), yaml),
+                budget, out, FileAccessProvider.current()).register(registry);
+        ProjectInput frozen = plan.prepare((entries, included) -> {}, file -> null, null).project();
+        assertEquals(2, frozen.units().size());
+        assertEquals(Set.of(DiscoveryReason.NOT_SCANNED), frozen.units().getLast().coverage().gaps());
+        for (ProjectInput.Unit unit : frozen.units()) {
+            assertEquals(configs.equals("[]"), unit.coverage().configsComplete());
+        }
+        ProjectIndex index = build(frozen);
+        assertEquals(1, index.graph().records(FILE).size());
+        assertTrue(index.gaps().containsValue(Set.of(DiscoveryReason.FILE_COUNT)));
+        assertFalse(index.graph().diagnosticCounts().containsKey(TaskCode.MISSING_CONFIG));
+        assertTrue(index.services("dev", "Shop").isEmpty());
+    }
+
     @Test
     void missingExplicitConfigurationDoesNotPromoteTheRemainingName() throws Exception {
         write(input, "backend/java/Order.java");
@@ -260,6 +291,33 @@ class ProjectBoundaryTest extends WorkspaceDirectories {
     }
 
     @Test
+    void moduleSourcesAndFingerprintsDistinguishJavaFromBothConfigurationModes() throws Exception {
+        write(input, "src/main/java/Default.java");
+        write(input, "src/main/resources/application.yml");
+        assertJavaSources(direct(input), List.of("src/main/java/Default.java"));
+
+        write(input, "backend/java/Order.java");
+        String generated = "target/generated-sources/mapper";
+        write(input, generated + "/Mapper.java");
+        write(input, "config/app.properties");
+        ProjectInput explicit = described(descriptor("[config/app.properties]"), Set.of(input.resolve(generated)));
+        assertJavaSources(explicit, List.of("backend/java/Order.java", generated + "/Mapper.java"));
+    }
+
+    private void assertJavaSources(ProjectInput frozen, List<String> expected) {
+        List<ProjectInput.Entry> files = frozen.units().getFirst().files();
+        assertEquals(expected.size() + 1, files.size());
+        for (ProjectInput.Entry file : files) {
+            boolean source = expected.contains(file.path());
+            assertEquals(source, file.javaSource());
+            assertEquals(source ? FingerprintKind.RAW : FingerprintKind.UNAVAILABLE, file.fingerprint().kind());
+        }
+        ProjectIndex index = build(frozen);
+        String module = index.graph().records(MODULE).getFirst().id();
+        assertEquals(expected, index.sources(module).stream().map(record -> ((SourceFile) record.fact()).path()).toList());
+    }
+
+    @Test
     void filesUseTheFrozenIdentityAndProjectionEvenOutsideTheSourceRoot() throws Exception {
         write(input, "backend/java/Order.java");
         Path config = write(input, "config/app.yml");
@@ -333,6 +391,9 @@ class ProjectBoundaryTest extends WorkspaceDirectories {
         WorkspaceException failure = assertThrows(
                 WorkspaceException.class, () -> described(yaml, Set.of()));
         assertEquals(WorkspaceRejectionReason.INVALID_INPUT, failure.reason());
+        assertEquals("bindings[0].service_name", failure.field());
+        assertEquals(15, failure.line());
+        assertEquals(19, failure.column());
         assertFalse(failure.getMessage().contains(value));
     }
 

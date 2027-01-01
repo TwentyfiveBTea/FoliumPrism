@@ -45,6 +45,21 @@ class ProjectInputTest extends WorkspaceDirectories {
     }
 
     @Test
+    void identifyOnlyPublishesAProjectWithAnOwnedFile() throws Exception {
+        Path config = Files.createDirectories(input.resolve("src/main/resources")).resolve("application.yml");
+        Files.writeString(config, "name: demo");
+        InputPlan.Analysis orphan = plan().identify((entries, included) -> {}, UUID.randomUUID());
+        assertEquals(1, orphan.result().inventory().files().size());
+        assertNull(orphan.index());
+        assertNull(orphan.result().manifest());
+
+        Files.createDirectories(input.resolve("src/main/java"));
+        InputPlan.Analysis owned = plan().identify((entries, included) -> {}, UUID.randomUUID());
+        assertEquals(1, owned.index().ownedFileCount());
+        assertNotNull(owned.result().manifest());
+    }
+
+    @Test
     void noFrozenFileMeansNoProject() throws Exception {
         InputPlan.Prepared empty = plan().prepare((entries, included) -> {}, file -> null, null);
         assertNull(empty.result().manifest());

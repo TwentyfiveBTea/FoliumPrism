@@ -30,6 +30,11 @@ public final class InputPlan {
     @FunctionalInterface
     public interface Progress extends DiscoveryInventory.Progress {
 
+        /**
+         * 发现完整结束时保留确定的纳入数，后续失败也不依赖结果清单计算总数
+         */
+        default void discovered(int total) {}
+
         default void reading(int project, long bytes) {}
 
         /**
@@ -71,6 +76,10 @@ public final class InputPlan {
         checkBinding();
         ProjectIndex index = ProjectIndex.build(prepared.project(), task.budget(), freeze);
         checkBinding();
+        // 发现的配置可能全部来自缺少源根的仓库，只有归入模块的文件可交付
+        if (index.ownedFileCount() == 0) {
+            return new Analysis(new Result(prepared.result().inventory(), null), null);
+        }
         return new Analysis(prepared.result(), index);
     }
 

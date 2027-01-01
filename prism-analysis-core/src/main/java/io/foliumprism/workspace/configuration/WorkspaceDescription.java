@@ -1,5 +1,9 @@
 package io.foliumprism.workspace.configuration;
 
+import io.foliumprism.model.Service;
+import io.foliumprism.workspace.exception.WorkspaceException;
+
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -21,6 +25,15 @@ public record WorkspaceDescription(UUID workspaceId, String name, String dataset
     public WorkspaceDescription {
         repositories = List.copyOf(repositories);
         bindings = Map.copyOf(bindings);
+    }
+
+    /**
+     * 仅工程识别要求选中名称可由语义模型表示。仅失败时从同次只读副本定位，不保留 YAML 节点
+     */
+    public void checkProjectBindings(ByteBuffer descriptor) throws WorkspaceException {
+        if (!bindings.values().stream().allMatch(Service::validName)) {
+            throw WorkspaceYaml.invalidBinding(descriptor, bindings);
+        }
     }
 
     @Override

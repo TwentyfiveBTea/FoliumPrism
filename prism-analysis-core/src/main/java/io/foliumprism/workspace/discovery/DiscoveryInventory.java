@@ -4,6 +4,7 @@ import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.workspace.discovery.DiscoveryResult.File;
 import io.foliumprism.workspace.discovery.DiscoveryResult.Project;
 import io.foliumprism.workspace.discovery.DiscoveryResult.Skipped;
+import io.foliumprism.workspace.enums.ConfigCoverage;
 import io.foliumprism.workspace.enums.DiscoveryReason;
 import io.foliumprism.workspace.enums.Inclusion;
 import io.foliumprism.workspace.exception.WorkspaceException;
@@ -37,7 +38,7 @@ public final class DiscoveryInventory {
     private final List<Skipped> skipped = new ArrayList<>();
     private final Map<DiscoveryReason, Integer> counts = new EnumMap<>(DiscoveryReason.class);
     private final Set<Project> sourceRoots = new HashSet<>();
-    private final Set<Project> completeConfigs = new HashSet<>();
+    private final Map<Project, ConfigCoverage> configs = new HashMap<>();
     private final Map<Project, Set<DiscoveryReason>> gaps = new HashMap<>();
     private final TaskBudget budget;
     private final Progress progress;
@@ -95,8 +96,7 @@ public final class DiscoveryInventory {
     }
 
     public File include(Path path, Inclusion rule, long size) throws WorkspaceException {
-        boolean javaSource = rule == Inclusion.JAVA || rule == Inclusion.GENERATED_JAVA;
-        if (!budget.fits(javaSource ? JAVA_BYTES : CONFIG_BYTES, 0, size)) {
+        if (!budget.fits(rule.isJavaSource() ? JAVA_BYTES : CONFIG_BYTES, 0, size)) {
             skip(path, FILE_SIZE);
             return null;
         }
@@ -129,7 +129,7 @@ public final class DiscoveryInventory {
             return false;
         });
         sourceRoots.remove(removed);
-        completeConfigs.remove(removed);
+        configs.remove(removed);
         skip(removed, null, MISSING);
     }
 
@@ -157,20 +157,35 @@ public final class DiscoveryInventory {
     /**
      * 生产源根可以为空，缺失源根则不能从同仓配置推断模块。可选配置不存在不算缺口
      */
-    public record Coverage(boolean sourceRoot, boolean configsComplete, Set<DiscoveryReason> gaps) {}
+    public record Coverage(boolean sourceRoot, ConfigCoverage configurations, Set<DiscoveryReason> gaps) {
+
+        public Coverage(boolean sourceRoot, boolean configsComplete, Set<DiscoveryReason> gaps) {
+            this(sourceRoot, configsComplete ? ConfigCoverage.COMPLETE : ConfigCoverage.INCOMPLETE, gaps);
+        }
+
+        public boolean configsComplete() {
+            return configurations == ConfigCoverage.COMPLETE;
+        }
+    }
 
     public void foundSourceRoot() {
         sourceRoots.add(project);
     }
 
     public void checkedConfigurations() {
-        completeConfigs.add(project);
+        configs.put(project, ConfigCoverage.COMPLETE);
+    }
+
+    public void missingConfiguration(Path path) {
+        configs.put(project, ConfigCoverage.MISSING);
+        skip(path, MISSING);
     }
 
     public Map<Project, Coverage> coverage() {
         Map<Project, Coverage> result = new HashMap<>();
         for (Project owner : projects) {
-            result.put(owner, new Coverage(sourceRoots.contains(owner), completeConfigs.contains(owner),
+            result.put(owner, new Coverage(sourceRoots.contains(owner),
+                    configs.getOrDefault(owner, ConfigCoverage.INCOMPLETE),
                     Set.copyOf(gaps.getOrDefault(owner, Set.of()))));
         }
         return Map.copyOf(result);

@@ -75,18 +75,28 @@ public final class EvidenceSource {
     }
 
     /**
-     * 从固定输入中的获准投影生成证据。序号同时标识配置字段及其来源，不接受另传的坐标
+     * 同一归属与用途按文件字段顺序逐项取证，字段序号与证据序号相同
      *
      * @throws IllegalArgumentException 文件标识无效、投影不可用或字段未获准
      */
     public static SourceEvidence projected(String fileId, FileFingerprint fingerprint, String ownerId,
                                            String role, int ordinal) {
+        return projected(fileId, fingerprint, ordinal, ownerId, role, ordinal);
+    }
+
+    /**
+     * 按文件内字段序号定位获准投影，证据序号独立按所属事实和用途编号
+     *
+     * @throws IllegalArgumentException 文件标识、证据归属或序号无效，投影不可用或字段未获准
+     */
+    public static SourceEvidence projected(String fileId, FileFingerprint fingerprint, int fieldOrdinal,
+                                           String ownerId, String role, int evidenceOrdinal) {
         if (!FILE.matcher(fileId).matches() || fingerprint.kind() != FingerprintKind.PROJECTION
-                || ordinal < 0 || ordinal >= fingerprint.fields().size()) {
+                || fieldOrdinal < 0 || fieldOrdinal >= fingerprint.fields().size()) {
             throw new IllegalArgumentException("无效的配置投影来源");
         }
-        return SourceEvidence.located(ownerId, role, ordinal, EvidenceOrigin.CONFIG, fileId,
-                fingerprint.digest(), fingerprint.range(ordinal));
+        return SourceEvidence.located(ownerId, role, evidenceOrdinal, EvidenceOrigin.CONFIG, fileId,
+                fingerprint.digest(), fingerprint.range(fieldOrdinal));
     }
 
     public FileFingerprint fingerprint() {

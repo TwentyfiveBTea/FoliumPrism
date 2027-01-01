@@ -5,7 +5,6 @@ import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.application.task.exception.TaskException;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
-import io.foliumprism.model.Service;
 import io.foliumprism.workspace.access.GitMetadata.Observation;
 import io.foliumprism.workspace.access.GitMetadata.Version;
 import io.foliumprism.workspace.access.SecureFileAccess.Entry;
@@ -32,7 +31,6 @@ import java.util.Map;
 import java.util.UUID;
 
 import static io.foliumprism.api.task.enums.ResourceLimit.*;
-import static io.foliumprism.workspace.enums.Inclusion.*;
 import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.*;
 
 /**
@@ -77,11 +75,14 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
         }
         checkpoint();
         workspace.verifyDescriptor(this::checkpoint);
-        if (identify && !binding.description().bindings().values().stream().allMatch(Service::validName)) {
-            throw new WorkspaceException(INVALID_INPUT);
+        if (identify) {
+            workspace.checkProjectBindings();
         }
         Survey first = workspace.survey(this);
         inventory = first.result();
+        if (inventory.complete()) {
+            progress.discovered(inventory.files().size());
+        }
         if (inventory.files().isEmpty()) {
             return new InputPlan.Prepared(new InputPlan.Result(inventory, null), null);
         }
@@ -97,7 +98,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
             snapshots.put(file, snapshot);
             copied += file.bytes();
             SourceText text = SourceText.decode(snapshot.content());
-            if (file.inclusion() == JAVA || file.inclusion() == GENERATED_JAVA) {
+            if (file.inclusion().isJavaSource()) {
                 fingerprints.put(file, FileFingerprint.javaSource(snapshot.content()));
             } else {
                 List<FileFingerprint.Field> fields = projection.fields(file);

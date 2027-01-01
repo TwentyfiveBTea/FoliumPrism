@@ -72,6 +72,9 @@ class InputTaskTest extends WorkspaceDirectories {
             TaskReceipt receipt = tasks.await(workspace, task.id());
             assertEquals(FAILED, receipt.state());
             assertEquals(TaskCode.NO_USABLE_INPUT, receipt.reason());
+            assertEquals(TaskStage.RESOLVE, receipt.stage());
+            assertEquals(TaskStage.DISCOVERY, receipt.diagnostics().stream()
+                    .filter(item -> item.code() == TaskCode.MISSING_FILE).findFirst().orElseThrow().stage());
             assertTrue(tasks.projectResult(workspace, task.id()).isEmpty());
             assertTrue(tasks.inputResult(workspace, task.id()).isEmpty());
             assertFalse(tasks.discoveryResult(workspace, task.id()).orElseThrow().complete());
@@ -81,12 +84,36 @@ class InputTaskTest extends WorkspaceDirectories {
     }
 
     @Test
+    void discoveryLimitKeepsItsStageAfterProjectResolution() throws Exception {
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            TaskBudget budget = TaskBudget.defaults().with(ResourceLimit.FILES, 1);
+            InputTask task = tasks.startProject(plan(FileAccessProvider.current(), budget), registry);
+            TaskReceipt receipt = tasks.await(task.request().workspaceId(), task.id());
+            assertEquals(PARTIAL, receipt.state());
+            assertNull(receipt.progress().total());
+            assertEquals(1, receipt.progress().succeeded());
+            assertEquals(TaskStage.RESOLVE, receipt.stage());
+            assertEquals(TaskCode.RESOURCE_LIMIT, receipt.diagnostics().getFirst().code());
+            assertEquals(TaskStage.DISCOVERY, receipt.diagnostics().getFirst().stage());
+        }
+    }
+
+    @Test
     void failedProjectDoesNotExposeFrozenInputOrPartOfTheGraph() throws Exception {
         try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
             TaskBudget budget = TaskBudget.defaults().with(ResourceLimit.RECORDS, 3);
             InputTask run = tasks.startProject(plan(FileAccessProvider.current(), budget), registry);
             UUID workspace = run.request().workspaceId();
-            assertEquals(TaskCode.RESOURCE_LIMIT, tasks.await(workspace, run.id()).reason());
+            TaskReceipt receipt = tasks.await(workspace, run.id());
+            assertEquals(TaskCode.RESOURCE_LIMIT, receipt.reason());
+            assertEquals(TaskStage.RESOLVE, receipt.stage());
+            TaskReceipt.Progress progress = receipt.progress();
+            assertEquals(2, progress.discovered());
+            assertEquals(2, progress.total());
+            assertEquals(0, progress.succeeded());
+            assertEquals(2, progress.unprocessed());
+            assertEquals(progress.discovered(), progress.succeeded() + progress.failed()
+                    + progress.skipped() + progress.unprocessed());
             assertTrue(tasks.inputResult(workspace, run.id()).isEmpty());
             assertTrue(tasks.projectResult(workspace, run.id()).isEmpty());
             assertTrue(tasks.lastSuccess(run.request()).isEmpty());
