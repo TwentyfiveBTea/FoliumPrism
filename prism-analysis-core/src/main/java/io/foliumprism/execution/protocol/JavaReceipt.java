@@ -15,6 +15,7 @@ import io.foliumprism.workspace.input.SourceText.Range;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +41,9 @@ final class JavaReceipt {
     private final List<Call> calls = new ArrayList<>();
     private final List<Integer> names = new ArrayList<>();
     private final List<JavaFacts.Annotation> annotations = new ArrayList<>();
+    private final Map<Integer, Integer> typeIndices = new HashMap<>();
+    private final Set<Integer> clients = new HashSet<>();
+    private int indexed;
     private MvcReceipt mvc;
     private int previousName = -1;
 
@@ -54,6 +58,10 @@ final class JavaReceipt {
      * 调用方核对帧公共字段；本层按封闭字段数校验载荷，拒绝多余内容
      */
     void accept(Map<?, ?> frame, int slot) throws IOException {
+        accept(frame, slot, null);
+    }
+
+    void accept(Map<?, ?> frame, int slot, String capability) throws IOException {
         require(file.equals(frame.get("file")) && Integer.valueOf(slot).equals(frame.get("slot")));
         int start = number(frame.get("start"));
         int end = number(frame.get("end"));
@@ -62,7 +70,11 @@ final class JavaReceipt {
                 if (mvc == null) {
                     mvc = new MvcReceipt(positions, evidence);
                 }
-                annotations.add(mvc.read(frame, start, end, declarations, names));
+                JavaFacts.Annotation item = mvc.read(frame, start, end, declarations, names);
+                if (capability != null) {
+                    verifyProducer(item, capability);
+                }
+                annotations.add(item);
                 return;
             }
             require(mvc == null);
@@ -77,6 +89,41 @@ final class JavaReceipt {
             }
         } catch (IllegalArgumentException invalid) {
             throw new IOException();
+        }
+    }
+
+    /**
+     * 共享映射注解须按源码中的声明归属区分生产方。按声明顺序推进，避免同名类型或嵌套类型
+     * 借用其他声明的客户端标记，也避免每个方法都重新遍历文件
+     */
+    private void verifyProducer(JavaFacts.Annotation item, String capability) throws IOException {
+        int index = item.declaration();
+        while (indexed <= index) {
+            Declaration type = declarations.get(indexed);
+            if (type.kind() == SymbolKind.TYPE) {
+                int body = positions.typeBody(names.get(indexed) + type.name().length());
+                require(typeIndices.putIfAbsent(body, indexed) == null);
+            }
+            indexed++;
+        }
+        Declaration declaration = declarations.get(index);
+        if (declaration.kind() == SymbolKind.TYPE) {
+            if (item.name().equals("FeignClient")) {
+                require(capability.equals("OPEN_FEIGN") && clients.add(index));
+            } else {
+                require(capability.equals("SPRING_MVC") && !positions.isInterface(names.get(index)));
+            }
+            return;
+        }
+        Integer owner = typeIndices.get(positions.enclosure(names.get(index)));
+        require(owner != null);
+        Declaration type = declarations.get(owner);
+        String path = type.owner().equals("<default>") ? type.name() : type.owner() + "." + type.name();
+        require(path.equals(declaration.owner()));
+        if (capability.equals("OPEN_FEIGN")) {
+            require(clients.contains(owner) && bodies.get(index) < 0);
+        } else {
+            require(capability.equals("SPRING_MVC") && !positions.isInterface(names.get(owner)));
         }
     }
 

@@ -46,6 +46,9 @@ final class JavaPositions {
                 top = pairs[open];
                 pairs[open] = i;
                 pairs[i] = open;
+            } else {
+                // 非括号位置复用同一索引，记录名称实际所在的最内层括号，避免逐个方法回扫
+                pairs[i] = top;
             }
         }
     }
@@ -107,13 +110,45 @@ final class JavaPositions {
      * 核验接口声明的关键字，排除同名类和注解类型
      */
     void requireInterface(int nameStart) throws IOException {
-        int end = skip(nameStart - 1, -1) + 1;
-        int begin = end - "interface".length();
-        name("interface", begin, end);
-        int previous = skip(begin - 1, -1);
-        if (previous >= 0 && text.charAt(previous) == '@') {
+        if (!isInterface(nameStart)) {
             throw new IOException();
         }
+    }
+
+    boolean isInterface(int nameStart) throws IOException {
+        int end = skip(nameStart - 1, -1) + 1;
+        int begin = end - "interface".length();
+        if (begin < 0 || !text.startsWith("interface", begin)) {
+            return false;
+        }
+        name("interface", begin, end);
+        int previous = skip(begin - 1, -1);
+        return previous < 0 || text.charAt(previous) != '@';
+    }
+
+    /**
+     * 跳过记录参数表和类型注解参数中的花括号。类型体必须闭合，且在当前声明内开始
+     */
+    int typeBody(int nameEnd) throws IOException {
+        for (int i = nameEnd; i < text.length(); i++) {
+            if (ignored.get(i)) {
+                continue;
+            }
+            char token = text.charAt(i);
+            if (token == '(') {
+                i = close(i);
+            } else if (token == '{') {
+                close(i);
+                return i;
+            } else if (token == ';' || token == '}') {
+                break;
+            }
+        }
+        throw new IOException();
+    }
+
+    int enclosure(int nameStart) {
+        return pairs[nameStart];
     }
 
     void name(String name, int start, int end) throws IOException {
