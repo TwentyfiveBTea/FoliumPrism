@@ -89,8 +89,9 @@ class NativeTrialTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     verify.report_supervisor(subprocess.CompletedProcess([], 0, out, err))
             report.assert_not_called()
-            verify.report_supervisor(subprocess.CompletedProcess([], 0, passed, ""))
+            verify.report_supervisor(subprocess.CompletedProcess([], 0, passed + "GRAPH F01 " + "ab" * 32, ""))
             report.assert_called_once()
+            self.assertNotIn("GRAPH", str(report.call_args))
             with self.assertRaises(subprocess.CalledProcessError):
                 verify.report_supervisor(subprocess.CompletedProcess([], 1, passed, "private path (WorkerTrial.java:51)"))
             self.assertIn("51", str(report.call_args))
@@ -105,6 +106,18 @@ class NativeTrialTest(unittest.TestCase):
             self.check_invalid_samples(row, sample, actual)
             verify.assess({"F02": row}, {"F02": [sample]}, [actual])
             self.assertIn("不可计算", str(report.call_args))
+
+    def test_graph_comparison_includes_every_replay_and_rejects_missing_extra_or_changed_graphs(self):
+        digest = "ab" * 32
+        baseline = {"F01": digest, "F15": digest}
+        replay = "GRAPH F15 " + digest
+        records = ["GRAPH F01 " + digest, replay, replay, replay]
+        with patch("builtins.print"):
+            verify.assess_graphs(baseline, records)
+            for lines in (records[1:], records[:-1], records + [replay], records + ["GRAPH unknown " + digest],
+                          records[:-1] + ["GRAPH F15 " + "cd" * 32]):
+                with self.assertRaises(RuntimeError):
+                    verify.assess_graphs(baseline, lines)
 
     def check_invalid_samples(self, row, sample, actual):
         for delta in (dict(state="RESOLVED"), dict(targets=["A"]), dict(reason="OTHER"), dict(calls=1),

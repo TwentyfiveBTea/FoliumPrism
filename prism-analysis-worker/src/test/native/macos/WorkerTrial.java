@@ -413,7 +413,27 @@ public final class WorkerTrial {
         if (scenario.startsWith("F") && !reference && !scenario.equals("F15")) {
             FeignTrial.result(scenario, index.graph());
         }
+        System.out.println("GRAPH " + scenario + " " + digest(index.graph(), receipt));
         return index;
+    }
+
+    /**
+     * 按图内稳定标识顺序覆盖所有记录（含诊断）和任务诊断计数
+     * 只交付整图摘要，不输出事实明文、临时身份、路径或运行耗时
+     */
+    private static String digest(SemanticGraph graph, TaskReceipt receipt) {
+        List<List<?>> records = new ArrayList<>();
+        for (RecordType type : RecordType.values()) {
+            for (SemanticRecord row : graph.records(type)) {
+                records.add(List.of(type.name(), row.id(), row.fact().key(), row.fact().data(),
+                        row.fact().location(), row.basis().projection(), row.revision().semanticHash(),
+                        row.revision().locationHash(), row.revision().basisHash(), row.revision().revisionId()));
+            }
+        }
+        return CanonicalJson.hash(Map.of("input", graph.version().inputId(), "records", records,
+                "state", receipt.state().name(), "truncated", receipt.truncated(),
+                "diagnostics", receipt.diagnosticCounts().entrySet().stream().sorted(Map.Entry.comparingByKey())
+                        .map(entry -> List.of(entry.getKey().name(), entry.getValue())).toList()));
     }
 
     private static Path privateDirectory(Path base, String name) throws IOException {

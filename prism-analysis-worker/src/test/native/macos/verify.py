@@ -14,6 +14,7 @@ import sys
 import tempfile
 import uuid
 import zipfile
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -128,6 +129,21 @@ def check_supervisor(location, worker, probe):
             raise RuntimeError("冻结答案不全")
         assess(answers, {"F01": ranges}, [json.loads(line[4:]) for line in trial.stdout.splitlines()
                                           if line.startswith("E01 ")])
+        # 仅在计分进程读取旧版回归摘要。F12-conflict 在建图前拒绝，另四组是宿主补充样例
+        baseline = json.loads((tests / "graphs-bf5fb80.json").read_text(encoding="utf-8"))
+        if baseline.keys() != (answers.keys() - {"F12-conflict"}) | {"F04-config", "S03-default", "S04", "methods"}:
+            raise RuntimeError("旧版整图基准不全")
+        assess_graphs(baseline, trial.stdout.splitlines())
+
+
+def assess_graphs(baseline, lines):
+    """对照 bf5fb80 的同批虚构输入和宿主摘要算法，独立于人工答案计分。"""
+    actual = Counter(line for line in lines if line.startswith("GRAPH "))
+    expected = {f"GRAPH {key} {digest}": 3 if key == "F15" else 1 for key, digest in baseline.items()}
+    if actual != expected:
+        changed = [line.split()[1] for line, count in expected.items() if actual[line] != count]
+        raise RuntimeError("整图摘要变化、重复或有额外结果", changed)
+    print(f"与 bf5fb80 对照 {len(baseline)} 组共 {sum(actual.values())} 张语义图一致", flush=True)
 
 
 def assess(answers, ranges, rows):
@@ -207,7 +223,8 @@ def report_supervisor(trial):
         raise RuntimeError("缺少受限 MVC 复核结果")
     if trial.stdout.splitlines().count("受限 Feign 样例复核通过") != 1:
         raise RuntimeError("缺少受限 Feign 复核结果")
-    print(*(line for line in trial.stdout.splitlines() if not line.startswith("E01 ")), sep="\n", flush=True)
+    print(*(line for line in trial.stdout.splitlines() if not line.startswith(("E01 ", "GRAPH "))),
+          sep="\n", flush=True)
 
 
 @contextmanager
