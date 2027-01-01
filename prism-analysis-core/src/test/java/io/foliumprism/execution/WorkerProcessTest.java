@@ -278,6 +278,30 @@ class WorkerProcessTest {
     }
 
     @Test
+    void onlyTheCurrentChannelCanReserveRetainedFieldsUntilTheTaskExits() throws Exception {
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
+            AtomicReference<ExecutionResources.Lease> lease = new AtomicReference<>();
+            UUID id = UUID.randomUUID();
+            FutureTask<Void> work = new FutureTask<>(() -> {
+                assertFalse(lease.get().reserve(1, 0));
+                WorkerProcess.run(resources, () -> child("ok"), (from, to) -> {
+                    from.readAllBytes();
+                    assertTrue(lease.get().reserve(1024, 0));
+                    assertFalse(lease.get().reserve(0, 1));
+                    assertFalse(lease.get().reserve(MEMORY_BYTES.maximum(), 0));
+                }, () -> {}, TIMEOUT, GRACE);
+                assertFalse(reserveMax(lease.get()));
+                return null;
+            });
+            lease.set(resources.tryAdmit(UUID.randomUUID(), id, work, () -> {}, () -> {}));
+            lease.get().start();
+            work.get(5, TimeUnit.SECONDS);
+            resources.awaitExit(id);
+            assertTrue(canReserveMax(resources));
+        }
+    }
+
+    @Test
     void keepsLeaseAndBytesWhileCommunicationOutlivesTheProcessAndItsOwner() throws Exception {
         try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
             CompletableFuture<Void> release = new CompletableFuture<>();

@@ -341,12 +341,15 @@ public final class ExecutionResources implements AutoCloseable {
         }
 
         /**
-         * 逐项同时预留两种资源，失败时不扣减任何一种
+         * 逐项预留资源。扫描许可归还后，仅允许当前任务的在用协议线程追加内存，沿用任务退出回收机制
          */
         public boolean reserve(long memoryBytes, long tempBytes) {
             synchronized (ExecutionResources.this) {
                 reap();
-                if (Thread.currentThread() != thread || !processingHeld || memoryBytes < 0 || tempBytes < 0
+                boolean owner = Thread.currentThread() == thread && processingHeld;
+                boolean channel = workerOwner == thread && worker != null && !retiring && worker.onChannel()
+                        && tempBytes == 0;
+                if (!owner && !channel || memoryBytes < 0 || tempBytes < 0
                         || memoryBytes > MEMORY_BYTES.maximum() - reservedMemory
                         || tempBytes > TEMP_BYTES.maximum() - reservedTemp) {
                     return false;

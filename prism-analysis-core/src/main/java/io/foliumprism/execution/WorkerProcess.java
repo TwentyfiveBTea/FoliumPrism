@@ -249,6 +249,10 @@ public final class WorkerProcess {
         }
     }
 
+    boolean onChannel() {
+        return Thread.currentThread() == channel;
+    }
+
     boolean exited() {
         return !channel.isAlive() && !diagnostics.isAlive() && (child == null || !child.isAlive())
                 && descendants.stream().noneMatch(ProcessHandle::isAlive);
