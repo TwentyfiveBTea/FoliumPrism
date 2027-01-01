@@ -8,9 +8,11 @@ import io.foliumprism.execution.policy.ExecutionPolicy;
 import io.foliumprism.execution.protocol.WorkerProtocol;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
+import io.foliumprism.model.symbol.enums.SymbolKind;
 import io.foliumprism.workspace.enums.ConfigIssue;
 import io.foliumprism.workspace.enums.ProjectionState;
 import io.foliumprism.workspace.input.FileFingerprint;
+import io.foliumprism.workspace.input.JavaFacts;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -110,6 +112,61 @@ class WorkerProtocolIT {
                 files.get(duplicate.fileId()).fields().stream().map(FileFingerprint.Field::state).toList());
         for (Slot slot : List.of(expression, restricted, duplicate)) {
             assertTrue(files.get(slot.fileId()).fields().stream().allMatch(item -> item.publicValue() == null));
+        }
+    }
+
+    @Test
+    void projectBindsAcrossFilesAndKeepsBrokenSlotsSeparate(@TempDir Path directory) throws Exception {
+        String source = "\uFEFF/*😀*/\r\nclass A { void run(Box<String> b) {\r\n"
+                + " b.find(1L); b.find(1L); b.find(Missing.id()); new Box<String>(); } }";
+        Slot caller = slot("1", "JAVA", source);
+        Slot target = slot("2", "JAVA", "@interface Marker { String[] value() default {}; } "
+                + "class Box<T> { Box() {} void find(long id) {} void find(String id) {} }");
+        Slot config = slot("3", "PROPERTIES", "spring.application.name=orders");
+        Slot broken = slot("4", "JAVA", "class Bad {");
+        Slot conflicts = slot("5", "JAVA", """
+                class C {
+                    void f() {} void f() {}
+                    long id(Object o) { return 1; }
+                    void take(long id) {}
+                    void run() { f(); take(id(null)); Runnable later = () -> run(); }
+                }
+                """);
+        List<Slot> slots = List.of(caller, config, broken, target, conflicts);
+        for (List<Slot> order : List.of(slots, slots.reversed())) {
+            Module module = Module.project(UUID.randomUUID(), "module_" + "a".repeat(64), order);
+            AtomicReference<WorkerProtocol.Delivery> staged = new AtomicReference<>();
+            try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
+                WorkerProcess.run(resources, () -> start(directory), (fromWorker, toWorker) ->
+                        staged.set(WorkerProtocol.analyze(module, fromWorker, toWorker, () -> {},
+                                TaskBudget.defaults(), bytes -> true)), () -> {},
+                        TimeUnit.SECONDS.toNanos(15), TimeUnit.SECONDS.toNanos(2), 0);
+            }
+            WorkerProtocol.Delivery result = staged.get();
+            assertEquals("orders", result.projections().get(config.fileId()).fields().getFirst().publicValue());
+            assertTrue(result.javaFacts().get(broken.fileId()).failed());
+            List<JavaFacts.Call> uncertain = result.javaFacts().get(conflicts.fileId()).calls();
+            assertEquals(List.of("BINDING_CONFLICT", "UNKNOWN_ARGUMENT", "UNKNOWN_ARGUMENT", "LAMBDA_BODY"),
+                    uncertain.stream().map(JavaFacts.Call::reason).toList());
+            assertEquals(2, uncertain.getFirst().targets().size());
+            List<JavaFacts.Call> calls = result.javaFacts().get(caller.fileId()).calls();
+            assertEquals(5, calls.size());
+            for (int i = 0; i < 2; i++) {
+                JavaFacts.Call call = calls.get(i);
+                assertEquals("", call.reason());
+                assertEquals(3, call.location().range().startLine());
+                assertEquals(i == 0 ? source.indexOf("b.find") : source.lastIndexOf("b.find(1L)"),
+                        call.location().range().startUtf16());
+                JavaFacts.Target match = call.targets().getFirst();
+                assertEquals(target.fileId(), match.file());
+                assertEquals(List.of("long"), result.javaFacts().get(match.file()).declarations()
+                        .get(match.declaration()).signature());
+            }
+            assertEquals("UNKNOWN_ARGUMENT", calls.get(2).reason());
+            assertTrue(calls.get(3).targets().isEmpty());
+            assertEquals("", calls.getLast().reason());
+            assertEquals(SymbolKind.CONSTRUCTOR, result.javaFacts().get(target.fileId()).declarations()
+                    .get(calls.getLast().targets().getFirst().declaration()).kind());
         }
     }
 
