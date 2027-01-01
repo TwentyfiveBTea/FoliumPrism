@@ -31,7 +31,8 @@ final class MvcReceipt {
     private static final long DECODE_BYTES_PER_UNIT = 2L * Character.BYTES;
     private static final int MAX_SOURCE_UNITS = 16 * 1024;
     static final String WEB = "org.springframework.web.bind.annotation.";
-    private static final Set<String> MAPPINGS = Set.of("GetMapping", "PostMapping", "RequestMapping");
+    private static final Set<String> MAPPINGS = Set.of("GetMapping", "PostMapping", "PutMapping",
+            "DeleteMapping", "PatchMapping", "RequestMapping");
 
     private final JavaPositions positions;
     private final EvidenceSource evidence;
@@ -112,13 +113,21 @@ final class MvcReceipt {
         String name = text(frame.get("annotation"));
         boolean controller = name.equals("RestController") || name.equals("Controller");
         SymbolKind kind = declarations.get(index).kind();
+        boolean client = name.equals("FeignClient");
         boolean gap = name.equals("UNRESOLVED_MAPPING");
-        require(kind == SymbolKind.TYPE ? controller || gap || name.equals("RequestMapping")
+        require(kind == SymbolKind.TYPE ? controller || client || gap || name.equals("RequestMapping")
                 : kind == SymbolKind.METHOD && MAPPINGS.contains(name));
         int first = positions.next(start + 1);
         int last = qualifiedEnd(first);
         String written = compact(first, last);
-        String expected = name.equals("Controller") ? "org.springframework.stereotype.Controller" : WEB + name;
+        if (client) {
+            positions.requireInterface(names.get(index));
+        }
+        String expected = switch (name) {
+            case "Controller" -> "org.springframework.stereotype.Controller";
+            case "FeignClient" -> "org.springframework.cloud.openfeign.FeignClient";
+            default -> WEB + name;
+        };
         List<?> span = list(frame.get("source"));
         Location origin = null;
         if (gap) {
@@ -145,7 +154,7 @@ final class MvcReceipt {
             reader = new MvcArguments(this, positions, evidence, declarations);
         }
         return new Annotation(index, name, evidence.location(start, end), origin,
-                reader.read(next, end - 1, attributes), ordinal);
+                reader.read(next, end - 1, attributes, client), ordinal);
     }
 
     /**

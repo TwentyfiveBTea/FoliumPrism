@@ -103,6 +103,19 @@ final class JavaPositions {
         return index;
     }
 
+    /**
+     * 核验接口声明的关键字，排除同名类和注解类型
+     */
+    void requireInterface(int nameStart) throws IOException {
+        int end = skip(nameStart - 1, -1) + 1;
+        int begin = end - "interface".length();
+        name("interface", begin, end);
+        int previous = skip(begin - 1, -1);
+        if (previous >= 0 && text.charAt(previous) == '@') {
+            throw new IOException();
+        }
+    }
+
     void name(String name, int start, int end) throws IOException {
         if (start < 0 || end > text.length() || end - start != name.length() || !text.startsWith(name, start)
                 || ignored.get(start) || start > 0 && Character.isJavaIdentifierPart(text.codePointBefore(start))

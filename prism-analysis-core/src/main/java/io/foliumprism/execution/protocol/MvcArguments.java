@@ -3,6 +3,7 @@ package io.foliumprism.execution.protocol;
 import io.foliumprism.model.evidence.EvidenceSource;
 import io.foliumprism.model.evidence.EvidenceSource.Location;
 import io.foliumprism.model.symbol.enums.SymbolKind;
+import io.foliumprism.workspace.input.FileFingerprint;
 import io.foliumprism.workspace.input.JavaFacts.Attribute;
 import io.foliumprism.workspace.input.JavaFacts.Declaration;
 import io.foliumprism.workspace.policy.DisclosurePolicy;
@@ -27,6 +28,7 @@ import static io.foliumprism.execution.protocol.JavaReceipt.text;
 final class MvcArguments {
 
     private static final int MAX_DEPTH = 64;
+    private static final Set<String> CLIENT_KEYS = Set.of("name", "value", "contextId", "path", "url");
     private static final Set<String> KEYS = Set.of(
             "path", "value", "method", "params", "headers", "consumes", "produces");
     private static final Set<String> METHODS = Set.of(
@@ -61,7 +63,8 @@ final class MvcArguments {
     /**
      * 依原文参数顺序消耗白名单帧。空数组也必须有对应记录，避免把缺帧误当作无约束
      */
-    List<Attribute> read(int open, int close, List<?> attributes) throws IOException {
+    List<Attribute> read(int open, int close, List<?> attributes, boolean client) throws IOException {
+        Set<String> accepted = client ? CLIENT_KEYS : KEYS;
         Iterator<?> frames = attributes.iterator();
         List<Attribute> result = new ArrayList<>();
         int i = positions.next(open + 1);
@@ -72,16 +75,16 @@ final class MvcArguments {
             String key = named ? source.substring(i, name) : "value";
             int start = named ? positions.next(equal + 1) : i;
             int end = expressionEnd(start, close);
-            if (KEYS.contains(key)) {
-                if (source.charAt(start) == '{' && positions.next(start + 1) < end - 1) {
+            if (accepted.contains(key)) {
+                if (!client && source.charAt(start) == '{' && positions.next(start + 1) < end - 1) {
                     int element = positions.next(start + 1);
                     while (element < end - 1) {
                         int limit = expressionEnd(element, end - 1);
-                        accept(frames, key, element, limit, result);
+                        accept(frames, key, element, limit, result, false);
                         element = advance(limit, end - 1);
                     }
                 } else {
-                    accept(frames, key, start, end, result);
+                    accept(frames, key, start, end, result, client);
                 }
             }
             i = advance(end, close);
@@ -120,7 +123,8 @@ final class MvcArguments {
         return end;
     }
 
-    private void accept(Iterator<?> frames, String key, int start, int end, List<Attribute> result) throws IOException {
+    private void accept(Iterator<?> frames, String key, int start, int end, List<Attribute> result, boolean client)
+            throws IOException {
         require(frames.hasNext());
         List<?> frame = list(frames.next());
         require(frame.size() == 5 && key.equals(frame.getFirst()) && number(frame.get(1)) == start
@@ -130,7 +134,7 @@ final class MvcArguments {
         String value = null;
         switch (text(frame.get(3))) {
             case "EMPTY" -> {
-                require(leaves.isEmpty() && source.charAt(start) == '{' && positions.next(start + 1) == end - 1);
+                require(!client && leaves.isEmpty() && source.charAt(start) == '{' && positions.next(start + 1) == end - 1);
                 return;
             }
             case "UNKNOWN" -> require(leaves.isEmpty());
@@ -148,11 +152,42 @@ final class MvcArguments {
             }
             default -> throw new IOException();
         }
+        Location location = evidence.location(start, end);
+        if (client && !key.equals("path")) {
+            result.add(clientAttribute(key, value, location, sources));
+            return;
+        }
         boolean restricted = value != null && DisclosurePolicy.restrictedMapping(key, value);
         if (value != null && (value.contains("${") || value.contains("#{"))) {
             value = null;
         }
-        result.add(new Attribute(key, restricted ? null : value, evidence.location(start, end), sources, restricted));
+        result.add(new Attribute(key, restricted ? null : value, location, sources, restricted));
+    }
+
+    /**
+     * 直连只区分空值、未知表达式和明确非空三种状态。服务引用仅公开安全的键名，
+     * 无论默认值能否解码都不将其用于寻址，原值及其摘要均不进入交付记录
+     */
+    private static Attribute clientAttribute(String key, String value, Location location, List<Location> sources) {
+        if (value == null || value.isEmpty()) {
+            return new Attribute(key, value, location, sources);
+        }
+        boolean dynamic = value.contains("${") || value.contains("#{");
+        if (key.equals("url")) {
+            return new Attribute(key, null, location, sources, !dynamic && !value.isBlank());
+        }
+        boolean placeholder = !key.equals("contextId") && value.startsWith("${") && value.endsWith("}");
+        if (dynamic && !placeholder) {
+            return new Attribute(key, null, location, sources);
+        }
+        if (placeholder) {
+            int colon = value.indexOf(':');
+            value = value.substring(2, colon < 0 ? value.length() - 1 : colon);
+        }
+        if (FileFingerprint.restriction(value) != null || DisclosurePolicy.restrictedMapping("value", value)) {
+            return new Attribute(key, null, location, sources, true);
+        }
+        return new Attribute(key, placeholder ? "${" + value + "}" : value, location, sources);
     }
 
     private String method(int start, int end, List<?> span, List<Location> sources) throws IOException {
