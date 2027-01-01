@@ -34,6 +34,7 @@ public final class ProjectIndex {
     private record ServiceName(String environment, String name) {}
 
     private final SemanticGraph graph;
+    private int javaFailures;
     private final Map<TaskCode, Integer> failures = new EnumMap<>(TaskCode.class);
     private final Map<String, Set<DiscoveryReason>> gaps = new HashMap<>();
     private final Map<ServiceName, List<SemanticRecord>> services = new HashMap<>();
@@ -55,7 +56,7 @@ public final class ProjectIndex {
     }
 
     private ProjectIndex(ProjectInput input, TaskBudget budget, Progress progress) {
-        graph = SemanticGraph.assemble(input.version(), add -> contribute(input, add, progress), budget,
+        graph = SemanticGraph.assemble(input.version(), add -> contribute(input, budget, add, progress), budget,
                 progress::check, progress::reserve);
         // 图内同类记录已按稳定身份排序，保留同名目标的完整集合
         for (SemanticRecord record : graph.records(RecordType.SERVICE)) {
@@ -81,7 +82,7 @@ public final class ProjectIndex {
         return new ProjectIndex(input, budget, progress);
     }
 
-    private void contribute(ProjectInput input, Consumer<SemanticRecord> add, Progress progress) {
+    private void contribute(ProjectInput input, TaskBudget budget, Consumer<SemanticRecord> add, Progress progress) {
         ModelVersion version = input.version();
         add.accept(version.record(new Workspace(input.name())));
         for (ProjectInput.Unit unit : input.units()) {
@@ -103,6 +104,10 @@ public final class ProjectIndex {
             SemanticRecord module = version.record(new SourceModule(repository.id(), unit.project().moduleKey(), roots));
             add.accept(module);
             List<SemanticRecord> configs = files(unit, module, add, progress);
+            if (!input.javaFacts().isEmpty()) {
+                JavaSemantics java = new JavaSemantics(version, budget, add, progress::check);
+                javaFailures += java.contribute(module.id(), sources.get(module.id()), input.javaFacts());
+            }
             ServiceIdentity.contribute(version, repository, module, input.environment(), unit.binding(),
                     unit.coverage().configurations(), configs, add);
         }
@@ -163,7 +168,19 @@ public final class ProjectIndex {
     }
 
     /**
-     * 统计已归入模块的源码及配置，包含整文件解析失败的配置。交付判断和成功数使用 {@link #usableFileCount()}
+     * 合并已归属的 Java 及配置文件失败，语义缺口和可恢复的局部错误不扣除文件
+     */
+    public Map<TaskCode, Integer> parseFailures() {
+        if (javaFailures == 0) {
+            return configurationFailures();
+        }
+        Map<TaskCode, Integer> combined = new EnumMap<>(failures);
+        combined.merge(TaskCode.SYNTAX_ERROR, javaFailures, Integer::sum);
+        return Map.copyOf(combined);
+    }
+
+    /**
+     * 统计已归入模块的源码及配置，包含整文件解析失败的输入。交付判断和成功数使用 {@link #usableFileCount()}
      */
     public int ownedFileCount() {
         return graph.count(RecordType.FILE);
@@ -173,7 +190,7 @@ public final class ProjectIndex {
      * 从模块归属数中扣除整文件解析失败，统一控制工程交付和任务回执
      */
     public int usableFileCount() {
-        return ownedFileCount() - failures.values().stream().mapToInt(Integer::intValue).sum();
+        return ownedFileCount() - javaFailures - failures.values().stream().mapToInt(Integer::intValue).sum();
     }
 
     /**

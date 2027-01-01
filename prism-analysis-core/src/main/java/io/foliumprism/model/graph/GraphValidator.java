@@ -273,7 +273,8 @@ final class GraphValidator {
                 Symbol method = require(target, Symbol.class);
                 Occurrence call = require(subject, Occurrence.class);
                 Symbol caller = require(call.callerId(), Symbol.class);
-                expect(method.kind() == SymbolKind.METHOD && owners.contains(target));
+                expect((method.kind() == SymbolKind.METHOD || method.kind() == SymbolKind.CONSTRUCTOR)
+                        && owners.contains(target));
                 if (reachable) {
                     expect(caller.moduleId().equals(method.moduleId()));
                     expect(decision.state() != RESOLVED || method.binding() == Binding.VERIFIED

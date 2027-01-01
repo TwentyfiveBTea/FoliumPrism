@@ -63,7 +63,7 @@ public final class InputPlan {
     record Prepared(Result result, ProjectInput project) {}
 
     /**
-     * 仅供宿主交付本次已核验的工程结果。无可用输入时仍保留发现清单和配置解析失败计数
+     * 仅供宿主交付本次已核验的工程结果。无可用输入时仍保留发现清单和整文件解析失败计数
      */
     public record Analysis(Result result, ProjectIndex index, Map<TaskCode, Integer> failures) {
 
@@ -72,7 +72,7 @@ public final class InputPlan {
         }
 
         public Analysis(Result result, ProjectIndex index) {
-            this(result, index, index == null ? Map.of() : index.configurationFailures());
+            this(result, index, index == null ? Map.of() : index.parseFailures());
         }
     }
 
@@ -90,7 +90,7 @@ public final class InputPlan {
         checkBinding();
         // 孤立配置及整文件解析失败均不能单独形成可交付输入
         if (index.usableFileCount() == 0) {
-            return new Analysis(new Result(prepared.result().inventory(), null), null, index.configurationFailures());
+            return new Analysis(new Result(prepared.result().inventory(), null), null, index.parseFailures());
         }
         return new Analysis(prepared.result(), index);
     }

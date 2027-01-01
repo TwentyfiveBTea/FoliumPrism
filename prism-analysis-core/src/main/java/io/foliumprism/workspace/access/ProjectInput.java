@@ -11,6 +11,7 @@ import io.foliumprism.workspace.enums.Inclusion;
 import io.foliumprism.workspace.git.GitState;
 import io.foliumprism.workspace.input.FileFingerprint;
 import io.foliumprism.workspace.input.InputManifest;
+import io.foliumprism.workspace.input.JavaFacts;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -27,6 +28,7 @@ public final class ProjectInput {
     private final String name;
     private final String environment;
     private final List<Unit> units;
+    private final Map<String, JavaFacts> javaFacts;
 
     public record Entry(InputManifest.Identity identity, Inclusion inclusion, FileFingerprint fingerprint) {
 
@@ -58,17 +60,26 @@ public final class ProjectInput {
         }
     }
 
-    /**
-     * 登记后的两份清单均按仓库键、相对路径排序，逐项核对，不能用显示名或输入序号重建身份
-     */
     ProjectInput(WorkspaceDescription description, List<Source> sources, Survey survey, InputManifest manifest,
                  Map<File, FileFingerprint> fingerprints, Map<Project, GitState> states, Runnable check) {
+        this(description, sources, survey, manifest, fingerprints, states, check, Map.of());
+    }
+
+    /**
+     * 登记后的两份清单均按仓库键、相对路径排序，逐项核对，不能用显示名或输入序号重建身份
+     * Java 事实只允许附在固定清单内的源码文件上
+     */
+    ProjectInput(WorkspaceDescription description, List<Source> sources, Survey survey, InputManifest manifest,
+                 Map<File, FileFingerprint> fingerprints, Map<Project, GitState> states, Runnable check,
+                 Map<String, JavaFacts> javaFacts) {
         version = new ModelVersion(description.workspaceId(), manifest.inputId());
+        this.javaFacts = Map.copyOf(javaFacts);
         name = description.name();
         environment = description.environment();
         List<Unit> selected = new ArrayList<>();
         List<File> files = survey.result().files();
         int position = 0;
+        int matched = 0;
         for (Project project : survey.result().projects()) {
             check.run();
             Source source = sources.get(project.index() - 1);
@@ -81,13 +92,16 @@ public final class ProjectInput {
                     throw new IllegalArgumentException("文件与固定清单不一致");
                 }
                 entries.add(new Entry(id, file.inclusion(), fingerprints.get(file)));
+                if (file.inclusion().isJavaSource() && this.javaFacts.containsKey(id.fileId())) {
+                    matched++;
+                }
             }
             List<String> generated = source.generated().stream().map(Path::toString)
                     .map(path -> path.replace(java.io.File.separatorChar, '/')).toList();
             selected.add(new Unit(project, states.get(project), description.bindings().get(project.repoKey()),
                     generated, entries, survey.coverage().get(project)));
         }
-        if (position != manifest.files().size() || position != files.size()) {
+        if (position != manifest.files().size() || position != files.size() || matched != this.javaFacts.size()) {
             throw new IllegalArgumentException("固定清单中存在未归属的文件");
         }
         units = List.copyOf(selected);
@@ -107,5 +121,12 @@ public final class ProjectInput {
 
     public List<Unit> units() {
         return units;
+    }
+
+    /**
+     * 只包含本次已交付的 Java 槽位，以固定清单文件标识为键
+     */
+    public Map<String, JavaFacts> javaFacts() {
+        return javaFacts;
     }
 }
