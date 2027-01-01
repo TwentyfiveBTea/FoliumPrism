@@ -7,6 +7,7 @@ import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
 import io.foliumprism.identity.CanonicalJson;
+import io.foliumprism.workspace.input.FileFingerprint;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -174,6 +175,106 @@ class WorkerProtocolTest {
         }
     }
 
+    @Test
+    void aDisplayLimitDoesNotDiscardRecoverableConfigurationFailures() throws IOException {
+        String first = "file_" + "3".repeat(64);
+        String second = "file_" + "4".repeat(64);
+        Module module = new Module(UUID.randomUUID(), MODULE, List.of(new Slot(FILE, "JAVA", UTF_8.encode("a")),
+                new Slot(first, "YAML", UTF_8.encode("a: [")), new Slot(second, "YAML", UTF_8.encode("b: ["))), true);
+        ByteArrayOutputStream requests = new ByteArrayOutputStream();
+        Peer peer = new Peer("", UnaryOperator.identity()) {
+
+            @Override
+            String responses() {
+                String hello = requests.toString(UTF_8);
+                String ready = Peer.response(hello, 1, "READY", Map.of("worker_protocol", 1, "capability",
+                        "CONFIG_V1", "java", Runtime.version().toString()));
+                String fact = Peer.response(hello, 2, "FACT", Map.of("file", FILE, "slot", 1, "code", "INPUT_VERIFIED",
+                        "start", 0, "end", 1));
+                String one = Peer.response(hello, 4, "PROBLEM", Map.of("file", first, "slot", 2,
+                        "code", "CONFIG_REJECTED", "reason", "INVALID"));
+                String two = Peer.response(hello, 6, "PROBLEM", Map.of("file", second, "slot", 3,
+                        "code", "CONFIG_REJECTED", "reason", "INVALID"));
+                return ready + fact + Peer.response(hello, 3, "PROGRESS", Map.of("completed", 1))
+                        + one + Peer.response(hello, 5, "PROGRESS", Map.of("completed", 2))
+                        + two + Peer.response(hello, 7, "PROGRESS", Map.of("completed", 3))
+                        + Peer.response(hello, 8, "DONE", Map.of("facts", 1, "problems", 2,
+                        "sha256", CanonicalJson.raw(UTF_8.encode(fact + one + two))));
+            }
+        };
+        TaskBudget budget = TaskBudget.defaults().with(ResourceLimit.DIAGNOSTICS, 1);
+        Map<String, FileFingerprint> results = WorkerProtocol.collect(module, peer, requests, () -> {}, budget);
+        assertEquals(2, results.size());
+        assertEquals(TaskCode.SYNTAX_ERROR, results.get(first).issue().code());
+        assertEquals(TaskCode.SYNTAX_ERROR, results.get(second).issue().code());
+    }
+
+    @Test
+    void checksSealedConfigAgainstOriginalDeclarationBeforeReturningFields() throws IOException {
+        String source = "spring.application.name=products\r\npassword=hidden";
+        Map<String, Object> field = Map.of("key", "spring.application.name", "ordinal", 0, "state", "KNOWN",
+                "start", 0, "end", 32, "value", "products", "reason", "DIRECT");
+        FileFingerprint projection = config(source, field, UnaryOperator.identity());
+        assertEquals("products", projection.fields().getFirst().publicValue());
+        assertEquals(32, projection.range(0).endUtf16());
+        for (Map.Entry<String, ?> mutation : Map.of("key", "password", "ordinal", 1, "state", "UNKNOWN",
+                "start", 1, "end", 33, "value", "service", "reason", "REFERENCE", "extra", "private",
+                "slot", 2, "file", MODULE).entrySet()) {
+            Map<String, Object> forged = new TreeMap<>(field);
+            forged.put(mutation.getKey(), mutation.getValue());
+            assertThrows(IOException.class, () -> config(source, forged, UnaryOperator.identity()), mutation.getKey());
+        }
+        assertThrows(IOException.class, () -> config("private.application.key=products", field, UnaryOperator.identity()));
+        assertThrows(IOException.class, () -> config(source, field, reply -> reply.replace("CONFIG_V1", "VERIFY_INPUT")));
+        assertThrows(IOException.class, () -> config(source, field, reply -> reply.replace("DONE", "FACT")));
+        assertThrows(IOException.class, () -> config(source, field, reply -> reply + "\n"));
+    }
+
+    @Test
+    void accountsForTheRetainedValueBeforeAcceptingAField() throws IOException {
+        TaskBudget small = TaskBudget.defaults().with(ResourceLimit.MEMORY_BYTES, 1024);
+        for (String name : List.of("products", "a".repeat(8192))) {
+            String line = "spring.application.name=" + name;
+            Map<String, Object> field = Map.of("key", "spring.application.name", "ordinal", 0, "state", "KNOWN",
+                    "start", 0, "end", line.length(), "value", name, "reason", "DIRECT");
+            if (name.equals("products")) {
+                assertEquals(name, config(line, field, UnaryOperator.identity(), small).fields().getFirst().publicValue());
+            } else {
+                assertEquals(TaskCode.RESOURCE_LIMIT, assertThrows(WorkerException.class,
+                        () -> config(line, field, UnaryOperator.identity(), small)).code());
+            }
+        }
+    }
+
+    private FileFingerprint config(String source, Map<String, Object> field, UnaryOperator<String> change)
+            throws IOException {
+        return config(source, field, change, TaskBudget.defaults());
+    }
+
+    private FileFingerprint config(String source, Map<String, Object> field, UnaryOperator<String> change,
+                                   TaskBudget budget) throws IOException {
+        ByteArrayOutputStream requests = new ByteArrayOutputStream();
+        Module module = new Module(UUID.randomUUID(), MODULE,
+                List.of(new Slot(FILE, "PROPERTIES", UTF_8.encode(source))), true);
+        InputStream input = new Peer(source, change) {
+
+            @Override
+            String responses() {
+                String hello = requests.toString(UTF_8);
+                String ready = Peer.response(hello, 1, "READY", Map.of("worker_protocol", 1, "capability",
+                        "CONFIG_V1", "java", Runtime.version().toString()));
+                Map<String, Object> data = new TreeMap<>(Map.of("file", FILE, "slot", 1, "code", "CONFIG_FIELD"));
+                data.putAll(field);
+                String facts = Peer.response(hello, 2, "FACT", data) + Peer.response(hello, 3, "FACT",
+                        Map.of("file", FILE, "slot", 1, "code", "CONFIG_END", "count", 1));
+                return ready + facts + Peer.response(hello, 4, "PROGRESS", Map.of("completed", 1))
+                        + Peer.response(hello, 5, "DONE", Map.of("facts", 2, "problems", 0,
+                        "sha256", CanonicalJson.raw(UTF_8.encode(facts))));
+            }
+        };
+        return WorkerProtocol.collect(module, input, requests, () -> {}, budget).get(FILE);
+    }
+
     private static Map<?, ?> parse(String line) {
         return (Map<?, ?>) CanonicalJson.parse(line.getBytes(UTF_8));
     }
@@ -181,7 +282,7 @@ class WorkerProtocolTest {
     /**
      * 用受控对端读出 HELLO 的一次性通道并生成具有独立预期的响应，逐项改变线路数据
      */
-    private static final class Peer extends InputStream {
+    private static class Peer extends InputStream {
 
         private final ByteArrayOutputStream requests = new ByteArrayOutputStream();
         private final UUID task = UUID.randomUUID();
@@ -203,18 +304,22 @@ class WorkerProtocolTest {
         @Override
         public int read() {
             if (reply == null) {
-                String hello = requests.toString(UTF_8);
-                channel = (String) parse(hello).get("channel");
-                String ready = response(hello, 1, "READY", Map.of("worker_protocol", 1, "capability", "VERIFY_INPUT",
-                        "java", Runtime.version().toString()));
-                String fact = response(hello, 2, "FACT", Map.of("file", FILE, "slot", 1, "code", "INPUT_VERIFIED",
-                        "start", 0, "end", source.length()));
-                String progress = response(hello, 3, "PROGRESS", Map.of("completed", 1));
-                String done = response(hello, 4, "DONE", Map.of("facts", 1, "problems", 0, "sha256",
-                        CanonicalJson.raw(UTF_8.encode(fact))));
-                reply = new ByteArrayInputStream(change.apply(ready + fact + progress + done).getBytes(UTF_8));
+                reply = new ByteArrayInputStream(change.apply(responses()).getBytes(UTF_8));
             }
             return reply.read();
+        }
+
+        String responses() {
+            String hello = requests.toString(UTF_8);
+            channel = (String) parse(hello).get("channel");
+            String ready = response(hello, 1, "READY", Map.of("worker_protocol", 1, "capability", "VERIFY_INPUT",
+                    "java", Runtime.version().toString()));
+            String fact = response(hello, 2, "FACT", Map.of("file", FILE, "slot", 1, "code", "INPUT_VERIFIED",
+                    "start", 0, "end", source.length()));
+            String progress = response(hello, 3, "PROGRESS", Map.of("completed", 1));
+            String done = response(hello, 4, "DONE", Map.of("facts", 1, "problems", 0, "sha256",
+                    CanonicalJson.raw(UTF_8.encode(fact))));
+            return ready + fact + progress + done;
         }
 
         private static String problem(String ready, String file, int slot) {
