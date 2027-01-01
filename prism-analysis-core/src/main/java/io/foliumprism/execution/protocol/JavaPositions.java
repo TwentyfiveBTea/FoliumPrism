@@ -11,6 +11,7 @@ final class JavaPositions {
 
     private final String text;
     private final int[] pairs;
+    private final BitSet literals = new BitSet();
     private final BitSet ignored = new BitSet();
 
     JavaPositions(String text) {
@@ -32,6 +33,7 @@ final class JavaPositions {
                 ignored.set(i, end);
                 i = end - 1;
             } else if (ch == '\'' || ch == '"') {
+                literals.set(i);
                 int end = quoted(i);
                 ignored.set(i, end);
                 i = end - 1;
@@ -46,6 +48,39 @@ final class JavaPositions {
                 pairs[i] = open;
             }
         }
+    }
+
+    String text() {
+        return text;
+    }
+
+    int next(int index) {
+        while (index < text.length() && (Character.isWhitespace(text.charAt(index))
+                || ignored.get(index) && !literals.get(index))) {
+            index++;
+        }
+        return index;
+    }
+
+    int tokenEnd(int index) throws IOException {
+        if (index >= text.length()) {
+            throw new IOException();
+        }
+        if (literals.get(index)) {
+            return quoted(index);
+        }
+        int end = index;
+        while (end < text.length() && Character.isJavaIdentifierPart(text.codePointAt(end))) {
+            end += Character.charCount(text.codePointAt(end));
+        }
+        return Math.max(index + 1, end);
+    }
+
+    int close(int index) throws IOException {
+        if (index >= text.length() || pairs[index] <= index) {
+            throw new IOException();
+        }
+        return pairs[index];
     }
 
     private int quoted(int start) {

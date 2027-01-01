@@ -38,6 +38,9 @@ final class JavaReceipt {
     private final List<Declaration> declarations = new ArrayList<>();
     private final List<Integer> bodies = new ArrayList<>();
     private final List<Call> calls = new ArrayList<>();
+    private final List<Integer> names = new ArrayList<>();
+    private final List<JavaFacts.Annotation> annotations = new ArrayList<>();
+    private MvcReceipt mvc;
     private int previousName = -1;
 
     JavaReceipt(String module, Slot slot) throws IOException {
@@ -52,10 +55,18 @@ final class JavaReceipt {
      */
     void accept(Map<?, ?> frame, int slot) throws IOException {
         require(file.equals(frame.get("file")) && Integer.valueOf(slot).equals(frame.get("slot")));
-        String name = text(frame.get("name"));
         int start = number(frame.get("start"));
         int end = number(frame.get("end"));
         try {
+            if ("MVC_ANNOTATION".equals(frame.get("code"))) {
+                if (mvc == null) {
+                    mvc = new MvcReceipt(positions, evidence);
+                }
+                annotations.add(mvc.read(frame, start, end, declarations, names));
+                return;
+            }
+            require(mvc == null);
+            String name = text(frame.get("name"));
             if ("JAVA_DECLARATION".equals(frame.get("code"))) {
                 require(frame.size() == 11 && calls.isEmpty() && start > previousName);
                 declaration(frame, name, start, end);
@@ -85,6 +96,7 @@ final class JavaReceipt {
         Declaration declaration = new Declaration(kind, owner, name, signature, binding, location);
         declaration.symbol(module, file, declarations.size());
         declarations.add(declaration);
+        names.add(start);
         bodies.add(kind == SymbolKind.METHOD || kind == SymbolKind.CONSTRUCTOR
                 ? positions.body(end, range.endUtf16(), kind == SymbolKind.CONSTRUCTOR) : -1);
     }
@@ -138,7 +150,7 @@ final class JavaReceipt {
         try {
             List<String> codes = strings(diagnostics);
             require(!codes.contains("SYNTAX_ERROR"));
-            return new JavaFacts(declarations, calls, codes, false);
+            return new JavaFacts(declarations, calls, codes, false, annotations);
         } catch (IllegalArgumentException invalid) {
             throw new IOException();
         }
@@ -173,22 +185,22 @@ final class JavaReceipt {
         }
     }
 
-    private static int number(Object value) throws IOException {
+    static int number(Object value) throws IOException {
         require(value instanceof Integer n && n >= 0);
         return (Integer) value;
     }
 
-    private static String text(Object value) throws IOException {
+    static String text(Object value) throws IOException {
         require(value instanceof String);
         return (String) value;
     }
 
-    private static List<?> list(Object value) throws IOException {
+    static List<?> list(Object value) throws IOException {
         require(value instanceof List<?>);
         return (List<?>) value;
     }
 
-    private static List<?> pair(Object value) throws IOException {
+    static List<?> pair(Object value) throws IOException {
         List<?> pair = list(value);
         require(pair.size() == 2);
         return pair;
@@ -202,7 +214,7 @@ final class JavaReceipt {
         return strings;
     }
 
-    private static void require(boolean valid) throws IOException {
+    static void require(boolean valid) throws IOException {
         if (!valid) {
             throw new IOException();
         }
