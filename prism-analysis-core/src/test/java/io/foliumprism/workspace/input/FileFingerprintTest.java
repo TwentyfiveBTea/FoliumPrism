@@ -37,6 +37,8 @@ class FileFingerprintTest {
         assertThrows(WorkspaceException.class, () -> FileFingerprint.project(source, List.of(first, first)));
         assertThrows(WorkspaceException.class, () -> FileFingerprint.project(source, List.of(second, first)));
         for (Field invalid : List.of(new Field("password", 0, KNOWN, "synthetic_secret", 0, 32),
+                new Field(key, 0, KNOWN, "10.20.30.40", 0, 32),
+                new Field(key, 0, KNOWN, "synthetic_secret", 0, 32),
                 new Field(key, 0, CONFLICT, "synthetic_secret", 0, 32),
                 new Field(key, 0, KNOWN, "${secret:synthetic_secret}", 0, 32),
                 new Field(key, 0, KNOWN, "products", 0, 33),
