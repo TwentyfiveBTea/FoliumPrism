@@ -2,6 +2,7 @@ package io.foliumprism.workspace.access;
 
 import io.foliumprism.api.task.AnalysisRequest;
 import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.identity.StableIds;
 import io.foliumprism.workspace.access.WorkspaceDiscovery.Source;
 import io.foliumprism.workspace.configuration.WorkspaceDescription;
@@ -49,7 +50,7 @@ public final class InputPlan {
     }
 
     /**
-     * 缺口由发现清单解释，全部不可用时没有输入清单
+     * 发现清单解释发现阶段的缺口，全部不可用时没有输入清单
      */
     public record Result(DiscoveryResult inventory, InputManifest manifest) {
 
@@ -62,9 +63,18 @@ public final class InputPlan {
     record Prepared(Result result, ProjectInput project) {}
 
     /**
-     * 仅供宿主交付本次已核验的工程结果，无可用输入时只有发现清单
+     * 仅供宿主交付本次已核验的工程结果。无可用输入时仍保留发现清单和配置解析失败计数
      */
-    public record Analysis(Result result, ProjectIndex index) {}
+    public record Analysis(Result result, ProjectIndex index, Map<TaskCode, Integer> failures) {
+
+        public Analysis {
+            failures = Map.copyOf(failures);
+        }
+
+        public Analysis(Result result, ProjectIndex index) {
+            this(result, index, index == null ? Map.of() : index.configurationFailures());
+        }
+    }
 
     public Analysis identify(Progress progress, UUID runId) throws WorkspaceException, InterruptedException {
         InputFreeze freeze = new InputFreeze(workspace, files, binding, task.budget(), progress);
@@ -72,13 +82,15 @@ public final class InputPlan {
         if (prepared.project() == null) {
             return new Analysis(prepared.result(), null);
         }
-        progress.resolving();
+        if (!isolated()) {
+            progress.resolving();
+        }
         checkBinding();
         ProjectIndex index = ProjectIndex.build(prepared.project(), task.budget(), freeze);
         checkBinding();
-        // 发现的配置可能全部来自缺少源根的仓库，只有归入模块的文件可交付
-        if (index.ownedFileCount() == 0) {
-            return new Analysis(new Result(prepared.result().inventory(), null), null);
+        // 孤立配置及整文件解析失败均不能单独形成可交付输入
+        if (index.usableFileCount() == 0) {
+            return new Analysis(new Result(prepared.result().inventory(), null), null, index.configurationFailures());
         }
         return new Analysis(prepared.result(), index);
     }
@@ -152,7 +164,7 @@ public final class InputPlan {
     }
 
     /**
-     * 固定单次任务的只读视图。正式配置提取接入前，缺少安全投影时不公开配置长度和摘要
+     * 固定单次任务的只读视图。普通输入任务不提取配置，不公开配置长度和摘要
      */
     public Result freeze(Progress progress) throws WorkspaceException {
         return freeze(progress, file -> null);

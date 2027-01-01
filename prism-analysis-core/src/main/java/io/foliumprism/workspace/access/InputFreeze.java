@@ -97,10 +97,11 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
             InputSnapshot snapshot = new InputSnapshot(read(file, first.entries().get(file)));
             snapshots.put(file, snapshot);
             copied += file.bytes();
-            SourceText text = SourceText.decode(snapshot.content());
             if (file.inclusion().isJavaSource()) {
+                SourceText.decode(snapshot.content());
                 fingerprints.put(file, FileFingerprint.javaSource(snapshot.content()));
-            } else {
+            } else if (!identify || workspace.session() == null) {
+                SourceText text = SourceText.decode(snapshot.content());
                 List<FileFingerprint.Field> fields = projection.fields(file);
                 fingerprints.put(file, fields == null ? FileFingerprint.unavailable()
                         : FileFingerprint.project(text, fields));
@@ -121,6 +122,17 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
         workspace.verifyDescriptor(this::checkpoint);
         first.verify(workspace.survey(this));
         checkpoint();
+        // 只有提取任务依赖进程返回的投影。等待处理许可期间不创建最终输入标识
+        if (identify && workspace.session() != null) {
+            dispatch(runId, true);
+            try {
+                progress.resolving();
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                throw new TaskException(TaskCode.CANCELLED);
+            }
+            checkpoint();
+        }
         InputManifest manifest;
         try {
             manifest = InputManifest.create(binding.description(), scopeId, inventory.projects(), fingerprints, states);
@@ -130,8 +142,8 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
         checkpoint();
         ProjectInput project = identify ? new ProjectInput(binding.description(), workspace.sources(), first, manifest,
                 fingerprints, states, () -> check(0, 0)) : null;
-        if (workspace.session() != null) {
-            dispatch(manifest, runId);
+        if (!identify && workspace.session() != null) {
+            dispatch(runId, false);
         }
         snapshots.clear();
         checkpoint();
@@ -139,29 +151,40 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
     }
 
     /**
-     * 清单已经按仓库键和相对路径排序。按相同逻辑键交付冻结字节，不根据清单重新访问文件
-     * 同一进程只接触一个模块，通道获得逻辑标识和类型，不传路径、仓库键或目录句柄
+     * 按已登记的仓库键和相对路径派发固定字节。仅根据逻辑键分配槽位，不预造临时输入版本
+     * 每份配置必须由同一进程交回对应投影或明确缺口，不能借用其他模块的结果
      */
-    private void dispatch(InputManifest manifest, UUID runId) throws WorkspaceException {
+    private void dispatch(UUID runId, boolean identify) throws WorkspaceException {
         progress.dispatch();
-        Map<String, Map<String, File>> byRepository = new HashMap<>();
-        for (File file : inventory.files()) {
-            byRepository.computeIfAbsent(file.project().repoKey(), ignored -> new HashMap<>()).put(file.path(), file);
-        }
-        List<InputManifest.Identity> identities = manifest.files();
+        List<File> files = inventory.files();
         int cursor = 0;
-        while (cursor < identities.size()) {
-            InputManifest.Identity first = identities.get(cursor);
-            Map<String, File> files = byRepository.get(first.repoKey());
-            progress.reading(files.get(first.path()).project().index(), copied);
-            List<Slot> slots = new ArrayList<>();
-            do {
+        while (cursor < files.size()) {
+            int begin = cursor;
+            Project project = files.get(begin).project();
+            progress.reading(project.index(), copied);
+            while (cursor < files.size() && files.get(cursor).project().equals(project)) {
+                cursor++;
+            }
+            List<File> group = files.subList(begin, cursor);
+            List<InputManifest.Identity> identities = InputManifest.identify(binding.description().workspaceId(),
+                    project, group.stream().map(File::path).toList());
+            List<Slot> slots = new ArrayList<>(group.size());
+            Map<String, File> configs = new HashMap<>();
+            for (int index = 0; index < group.size(); index++) {
                 checkpoint();
-                InputManifest.Identity identity = identities.get(cursor++);
-                File file = files.get(identity.path());
-                slots.add(new Slot(identity.fileId(), InputManifest.kind(file), snapshots.remove(file).content()));
-            } while (cursor < identities.size() && first.moduleId().equals(identities.get(cursor).moduleId()));
-            workspace.session().transfer(new Module(runId, first.moduleId(), slots), this::checkTransfer);
+                File file = group.get(index);
+                String id = identities.get(index).fileId();
+                slots.add(new Slot(id, InputManifest.kind(file), snapshots.remove(file).content()));
+                if (identify && !file.inclusion().isJavaSource()) {
+                    configs.put(id, file);
+                }
+            }
+            Module module = new Module(runId, identities.getFirst().moduleId(), slots, identify);
+            Map<String, FileFingerprint> projections = workspace.session().collect(module, this::checkTransfer, this::reserve);
+            if (!projections.keySet().equals(configs.keySet())) {
+                throw new TaskException(TaskCode.PROTOCOL_ERROR);
+            }
+            projections.forEach((id, projection) -> fingerprints.put(configs.get(id), projection));
             progress.reading(0, copied);
         }
         if (!snapshots.isEmpty()) {

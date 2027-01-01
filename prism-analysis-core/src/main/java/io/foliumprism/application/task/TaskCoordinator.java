@@ -505,7 +505,7 @@ public final class TaskCoordinator implements AutoCloseable {
         TaskCode failure = INTERNAL_ERROR;
         UUID result = null;
         InputPlan.Result prepared = null;
-        ProjectIndex project = null;
+        InputPlan.Analysis analysis = null;
         try {
             if (!run.lease.acquireProcessing(remaining(run))) {
                 throw new TaskException(TIMEOUT);
@@ -516,9 +516,8 @@ public final class TaskCoordinator implements AutoCloseable {
                     run.begin();
                 }
                 if (input != null && run.projectRequest != null) {
-                    InputPlan.Analysis analysis = input.identify(progress(run), run.id);
+                    analysis = input.identify(progress(run), run.id);
                     prepared = analysis.result();
-                    project = analysis.index();
                 } else if (input != null) {
                     prepared = input.freeze(progress(run), run.id);
                 } else if (discovery != null) {
@@ -557,7 +556,7 @@ public final class TaskCoordinator implements AutoCloseable {
                     if (input != null) {
                         run.logBytes = input.logBytes();
                     }
-                    complete(run, result, input, prepared, project, failure);
+                    complete(run, result, input, prepared, analysis, failure);
                 } finally {
                     release(run);
                     notifyAll();
@@ -570,7 +569,7 @@ public final class TaskCoordinator implements AutoCloseable {
      * 提交与取消在同一临界区判断，宿主仍须确认线程退出后才能归还额度
      */
     private void complete(TaskRun run, UUID result, InputPlan input, InputPlan.Result prepared,
-                          ProjectIndex project, TaskCode failure) {
+                          InputPlan.Analysis analysis, TaskCode failure) {
         if (failure == COMMIT_UNKNOWN) {
             uncertain.add(new Scope(run.request));
         }
@@ -592,11 +591,12 @@ public final class TaskCoordinator implements AutoCloseable {
                         input.checkBinding();
                         requireBase(run);
                     }
+                    ProjectIndex project = analysis == null ? null : analysis.index();
                     int usable = prepared.inventory().files().size();
-                    if (run.projectRequest != null) {
-                        usable = project == null ? 0 : project.ownedFileCount();
+                    if (analysis != null) {
+                        usable = project == null ? 0 : project.usableFileCount();
                     }
-                    run.finishDiscovery(prepared.inventory(), usable);
+                    run.finishDiscovery(prepared.inventory(), usable, analysis == null ? Map.of() : analysis.failures());
                     if (usable > 0) {
                         run.manifest = prepared.manifest();
                         run.project = project;

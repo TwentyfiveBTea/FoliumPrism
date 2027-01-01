@@ -20,7 +20,12 @@ import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
 import io.foliumprism.model.enums.RecordType;
 import io.foliumprism.workspace.configuration.WorkspaceRequest;
+import io.foliumprism.workspace.discovery.DiscoveryResult;
+import io.foliumprism.workspace.enums.ConfigIssue;
+import io.foliumprism.workspace.enums.ProjectionState;
 import io.foliumprism.workspace.exception.WorkspaceException;
+import io.foliumprism.workspace.input.FileFingerprint;
+import io.foliumprism.workspace.input.SourceText;
 import io.foliumprism.workspace.policy.DiscoveryPolicy;
 import io.foliumprism.workspace.project.ProjectIndex;
 import org.junit.jupiter.api.BeforeEach;
@@ -28,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -197,6 +203,118 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
             assertEquals(TaskCode.DENIED, assertThrows(TaskException.class,
                     () -> tasks.discoveryResult(workspace, task.id())).code());
             assertEquals(SUCCEEDED, tasks.status(workspace, task.id()).state());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"INVALID, SYNTAX_ERROR", "LIMIT, FILE_LIMIT", "OVERLAY, UNRESOLVED_REFERENCE",
+            "UNSAFE, SYNTAX_ERROR", "UNSUPPORTED, UNRESOLVED_REFERENCE", "DUPLICATE, BINDING_CONFLICT"})
+    void rejectedConfigurationsAreFailuresAndCannotAlonePublishAnInput(ConfigIssue issue, TaskCode expected)
+            throws Exception {
+        Path resources = Files.createDirectories(input.resolve("src/main/resources"));
+        Files.writeString(resources.resolve("application.yml"), "invalid");
+        Files.writeString(resources.resolve("application.properties"), "invalid");
+        WorkerIsolation gate = IsolationFixture.project(slot -> FileFingerprint.unavailable(issue));
+        AnalysisRequest limited = new AnalysisRequest(UUID.randomUUID(), UUID.randomUUID(),
+                TaskBudget.defaults().with(ResourceLimit.DIAGNOSTICS, 1));
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            for (boolean withSource : List.of(true, false)) {
+                if (!withSource) {
+                    Files.delete(java);
+                }
+                InputTask task = tasks.startProject(plan(limited, gate, input), registry);
+                UUID workspace = task.request().workspaceId();
+                TaskReceipt receipt = tasks.await(workspace, task.id());
+                assertEquals(withSource ? PARTIAL : FAILED, receipt.state());
+                assertEquals(withSource ? 1 : 0, receipt.progress().succeeded());
+                assertEquals(2, receipt.progress().failed());
+                assertEquals(0, receipt.progress().skipped());
+                assertEquals(0, receipt.progress().unprocessed());
+                assertEquals(2, receipt.diagnosticCounts().get(expected));
+                assertEquals(1, receipt.diagnostics().stream()
+                        .filter(item -> item.stage() == TaskStage.PARSE && item.code() == expected).count());
+                assertEquals(withSource, tasks.inputResult(workspace, task.id()).isPresent());
+                assertEquals(withSource, tasks.projectResult(workspace, task.id()).isPresent());
+                DiscoveryResult discovery = tasks.discoveryResult(workspace, task.id()).orElseThrow();
+                assertEquals(withSource ? 3 : 2, discovery.files().size());
+                assertTrue(discovery.counts().isEmpty());
+                if (withSource) {
+                    ProjectIndex index = tasks.projectResult(workspace, task.id()).orElseThrow();
+                    assertEquals(3, index.ownedFileCount());
+                    assertEquals(1, index.usableFileCount());
+                    assertEquals(2, index.graph().diagnosticCounts().get(expected));
+                } else {
+                    assertEquals(issue == ConfigIssue.LIMIT ? TaskCode.RESOURCE_LIMIT : TaskCode.NO_USABLE_INPUT,
+                            receipt.reason());
+                }
+            }
+        }
+    }
+
+    @Test
+    void threeDefaultFormatsAgreeOrConflictOnlyWithinTheirOwnRepository() throws Exception {
+        Path resources = Files.createDirectories(input.resolve("src/main/resources"));
+        Path another = Files.createDirectories(other.resolve("src/main/resources"));
+        Files.writeString(resources.resolve("application.properties"), "spring.application.name=products");
+        Files.writeString(resources.resolve("application.yml"), "spring.application.name: products");
+        Files.writeString(another.resolve("application.yml"), "spring.application.name: products");
+        WorkerIsolation gate = IsolationFixture.project(slot -> {
+            String line = UTF_8.decode(slot.content()).toString();
+            String name = line.substring(line.lastIndexOf(' ') + 1);
+            if (line.contains("=")) {
+                name = line.substring(line.indexOf('=') + 1);
+            }
+            return FileFingerprint.project(SourceText.decode(slot.content()), List.of(
+                    new FileFingerprint.Field("spring.application.name", 0, ProjectionState.KNOWN, name, 0, line.length())));
+        });
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            for (String name : List.of("catalog", "products")) {
+                Files.writeString(resources.resolve("application.yaml"), "spring.application.name: " + name);
+                InputTask task = tasks.startProject(plan(gate, input, other), registry);
+                UUID workspace = task.request().workspaceId();
+                assertEquals(SUCCEEDED, tasks.await(workspace, task.id()).state());
+                ProjectIndex index = tasks.projectResult(workspace, task.id()).orElseThrow();
+                assertEquals(4, index.graph().count(RecordType.CONFIG));
+                assertTrue(index.services("local", "catalog").isEmpty());
+                boolean conflict = name.equals("catalog");
+                assertEquals(conflict ? 1 : 2, index.services("local", "products").size());
+                assertEquals(conflict, index.graph().diagnosticCounts().containsKey(TaskCode.BINDING_CONFLICT));
+            }
+        }
+    }
+
+    @Test
+    void sealsIdentityOnlyAfterTheVerifiedProjectionAndKeepsTheOrdinaryInputContract() throws Exception {
+        Path config = Files.createDirectories(input.resolve("src/main/resources")).resolve("application.properties");
+        AtomicReference<String> current = new AtomicReference<>("products");
+        WorkerIsolation gate = IsolationFixture.project(slot -> {
+            String name = current.get();
+            return FileFingerprint.project(SourceText.decode(slot.content()), List.of(
+                    new FileFingerprint.Field("spring.application.name", 0, ProjectionState.KNOWN,
+                            name, 0, 24 + name.length())));
+        });
+        try (TaskCoordinator tasks = new TaskCoordinator(new ControlledSource())) {
+            List<String> inputs = new ArrayList<>();
+            for (String name : List.of("products", "products", "catalog")) {
+                current.set(name);
+                Files.writeString(config, "spring.application.name=" + name + "\r\npassword=private" + inputs.size());
+                InputTask task = tasks.startProject(plan(gate, input), registry);
+                UUID workspace = task.request().workspaceId();
+                assertEquals(SUCCEEDED, tasks.await(workspace, task.id()).state());
+                ProjectIndex index = tasks.projectResult(workspace, task.id()).orElseThrow();
+                assertEquals(1, index.services("local", name).size());
+                String id = tasks.inputResult(workspace, task.id()).orElseThrow().inputId();
+                assertEquals(id, index.graph().version().inputId());
+                inputs.add(id);
+            }
+            assertEquals(inputs.getFirst(), inputs.get(1));
+            assertNotEquals(inputs.getFirst(), inputs.getLast());
+            InputTask plain = tasks.startInput(plan(gate, input), registry);
+            UUID workspace = plain.request().workspaceId();
+            assertEquals(SUCCEEDED, tasks.await(workspace, plain.id()).state());
+            String manifest = new String(tasks.inputResult(workspace, plain.id()).orElseThrow().bytes(), UTF_8);
+            assertTrue(manifest.contains("UNAVAILABLE"));
+            assertFalse(manifest.contains("private"));
         }
     }
 

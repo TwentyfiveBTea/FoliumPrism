@@ -229,10 +229,11 @@ final class TaskRun {
     }
 
     /**
-     * 发现阶段的文件尚未解析，独立统计，不向已验证文件列表写入临时标识
-     * 每类缺口只生成一条摘要，原始数量和明细由清单保留
+     * 发现缺口与配置解析失败分阶段汇总，不向已验证文件列表写入临时标识
+     * 发现清单仅保留发现阶段的计数与明细。解析失败按诊断码计入回执，摘要受展示上限约束
+     * 工程部分交付时可从语义图追溯文件级解析诊断，没有可用输入时不交付语义图
      */
-    void finishDiscovery(DiscoveryResult result, int usable) {
+    void finishDiscovery(DiscoveryResult result, int usable, Map<TaskCode, Integer> failures) {
         result.counts().forEach((reason, count) -> {
             TaskCode issue = reason.issue();
             if (issue != null) {
@@ -242,7 +243,12 @@ final class TaskRun {
         });
         inventory = result;
         // 工程任务只计算已归属文件。孤立配置仍留在发现清单中，计入跳过
-        skipped = result.files().size() - usable;
+        failures.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+            report(entry.getKey(), TaskStage.PARSE, null, null);
+            counts.merge(entry.getKey(), entry.getValue() - 1, Integer::sum);
+            failed += entry.getValue();
+        });
+        skipped = result.files().size() - usable - failed;
         if (usable == 0) {
             fail(counts.containsKey(FILE_LIMIT) || counts.containsKey(RESOURCE_LIMIT)
                     ? RESOURCE_LIMIT : NO_USABLE_INPUT);
@@ -252,7 +258,7 @@ final class TaskRun {
             total = discovered;
         }
         transition(VERIFYING);
-        transition(result.complete() ? SUCCEEDED : PARTIAL);
+        transition(result.complete() && failed == 0 ? SUCCEEDED : PARTIAL);
         endedAt = Instant.now();
     }
 
@@ -275,7 +281,7 @@ final class TaskRun {
     }
 
     TaskReceipt receipt() {
-        int succeeded = inventory == null ? accepted.size() : discovered - skipped;
+        int succeeded = inventory == null ? accepted.size() : discovered - skipped - failed;
         // 发现提前结束时总量未知，仍须核算已经发现但尚未交付的文件
         int known = total != null ? total : discovered;
         int pending = known - succeeded - failed - skipped;
