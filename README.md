@@ -1,6 +1,6 @@
 # FoliumPrism
 
-面向 Spring 生态的静态语义分析工具。当前 CLI 仅提供构建和依赖自检，使用内置 Java 样例验证独立 JDT 进程。Core 已提供受限的文件清单入口，CLI 暂不接受项目路径。
+面向 Spring 生态的静态语义分析工具。当前 CLI 仅提供构建和依赖自检，使用内置 Java 样例验证独立 JDT 进程。Core 已提供授权清单、工程识别、受限配置提取和模块内 Java 静态调用分析，CLI 暂不接受项目路径。
 
 ## 构建与自检
 
@@ -26,8 +26,8 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ## 模块与验证范围
 
-- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算、工程归属和服务身份、任务编排及内存语义图，并提供 Java 自检入口，启动独立 JVM 并校验结果。
-- `prism-analysis-worker` 保留内置 JDT 自检入口，另提供受限的单模块输入核验入口。
+- `prism-analysis-core` 负责工作区授权、文件发现、输入冻结、标识计算、工程归属、服务身份、Java 事实核验、任务编排及内存语义图，并提供 Java 自检入口，启动独立 JVM 并校验结果。
+- `prism-analysis-worker` 保留内置 JDT 自检入口，另在受限进程内核验输入、提取配置及解析同模块 Java 源码。
 - `prism-analysis-cli` 通过 picocli 调用 Core，组装 `target/probe/lib/` 和 `target/probe/worker/lib/` 两组原始 JAR。自检时请保留两者的相对位置，只运行自己构建的受信产物。
 
 `verify` 会核对两个目录的文件及其内容，并从独立进程执行命令行和 Java 调用测试。使用 `--help` 查看参数。自检只验证工程连通性与样例行为。当前分装没有绑定受限分析应用，不能用来分析真实仓库。
@@ -116,13 +116,13 @@ java -cp 'prism-analysis-cli/target/probe/lib/*' io.foliumprism.cli.PrismCli --s
 
 ### Worker 隔离与仓库准入
 
-**05-A 已通过 macOS 26.3.1 arm64 单用户本地验收，满足步骤 06 至 08 的隔离前置条件。** [本机实测](docs/project/技术设计/开发前设计/08-验收语料与标准答案.md#单用户本地复验)使用虚构项目和临时绑定的受限应用。当前 CLI 仅支持自检，常规自检分装不提供真实项目分析。
+**05-A 已通过 macOS 26.3.1 arm64 单用户本地验收，满足步骤 06 至 09 的隔离前置条件。** [本机实测](docs/project/技术设计/开发前设计/08-验收语料与标准答案.md#单用户本地复验)使用虚构项目和临时绑定的受限应用。当前 CLI 仅支持自检，常规自检分装不提供真实项目分析。
 
 本地验收允许系统确认给定路径的存在性，也允许同一应用身份的测试探针在自有容器内互见合成标记。两项均单独记录。正式 Worker 不得主动探查其他路径、读取外部正文、列目录、写入项目数据或串用其他任务的输入。多用户、远程运行或引入可执行扩展前须重新评估。
 
 - [分析准入检查](prism-analysis-core/src/main/java/io/foliumprism/execution/isolation/WorkerIsolation.java)适用于 `analyze` 及其内部扫描、分析重试、指定来源的 `doctor`、`workspace init` 及片段回源。先核对当次授权、在途额度、系统和 JDK 系列、协议、策略及宿主构建时绑定的应用摘要。再用受控输入完成受限启动、握手、往返与回收，成功后才创建文件访问器。分析隔离预检失败不探测目标，不降级为清单。
 - [macOS 启动器](prism-analysis-core/src/main/java/io/foliumprism/execution/platform/macos/MacOsWorker.java)只选择与宿主分装的固定应用，在启动前和输入交付前分别核对包与运行进程。辅助程序清空环境、关闭多余句柄、核验沙盒、设置资源限制，使用包内运行时从 JNI 启动固定入口。普通 JVM 和实验策略不能替代这一过程。
-- [输入交付](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)复核授权、物理根和固定字节后按模块分配只读槽位。[Core](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/WorkerProtocol.java) 和 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/protocol/WorkerMain.java) 使用独立的 `worker_protocol=1`，在专有管道传输有界 JSONL。每块最多 96 KiB 原始字节，单文件可跨多帧。序号、身份、长度、摘要、封口、结果位置、尾帧和正常退出均须核验。普通输入任务只核验槽位，工程任务另协商 `CONFIG_V1` 提取配置。
+- [输入交付](prism-analysis-core/src/main/java/io/foliumprism/workspace/access/InputFreeze.java)复核授权、物理根和固定字节后按模块分配只读槽位。[Core](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/WorkerProtocol.java) 和 [Worker](prism-analysis-worker/src/main/java/io/foliumprism/worker/protocol/WorkerMain.java) 使用独立的 `worker_protocol=1`，在专有管道传输有界 JSONL。每块最多 96 KiB 原始字节，单文件可跨多帧。序号、身份、长度、摘要、封口、结果位置、尾帧和正常退出均须核验。普通输入任务只核验槽位，工程预检和模块分析协商 `PROJECT_V1`，同一次交接返回配置和 Java 事实。`CONFIG_V1` 保留为仅提取配置的兼容能力。
 - [进程监督](prism-analysis-core/src/main/java/io/foliumprism/execution/WorkerProcess.java)在预检和模块处理之间共用一个进程名额，与扫描许可分开。使用两条短期平台线程处理协议和错误流。任务总时限包括预检和排队，预检与各模块共享日志上限。撤权、超时、崩溃或协议异常均停止交付。回收超时保留相关额度，重试须重新准入和固定输入。
 
 当前策略 `macos-app-sandbox-v3` 不为 Worker 分配可写的任务临时区。JVM 堆、直接内存、元空间分别限制为 512、128、128 MiB。宿主在放行管道前取首个 RSS 样本，之后循环检查直至进程退出，每轮最多等待 20 ms。1 GiB 等值允许，首次观测超额或确认 JVM 内存耗尽时终止并返回 `RESOURCE_LIMIT`，监测失效返回 `UNSUPPORTED`。采样可能漏掉短时峰值。已有有效样本后内核若明确报告进程消失，宿主最多等 20 ms 确认退出，仍核对退出码及协议完整性。
@@ -200,6 +200,21 @@ python3 -B prism-analysis-worker/src/test/native/macos/verify.py
 ```sh
 ./mvnw -B -ntp -pl prism-analysis-worker '-Dtest=*Config*Test,WorkerMainTest' test
 ./mvnw -B -ntp -pl prism-analysis-core '-Dtest=ConfigReceiptTest,WorkerProtocolTest,WorkerIsolationTest,RepositoryAdmissionTest,FileFingerprintTest,ServiceIdentityTest,ProjectBoundaryTest,E01ProjectTest' test
+```
+
+### 模块内 Java 调用
+
+步骤 09 通过 `startProject` 处理已授权、冻结的源码。[语言进程](prism-analysis-worker/src/main/java/io/foliumprism/worker/java/JavaModule.java)使用 Eclipse JDT 的 ECJ 前端，在内存中联合解析同一模块的 Java 21 文件。类型环境只含本次可见源码与包内 JRT，不加载宿主类路径、其他仓库、构建脚本或注解处理器，不生成字节码。
+
+- 提取类型、字段、方法、显式构造器和形参，利用包、导入、可访问性和擦除签名区分声明。已知接收者和实参按编译期绑定核验重载，接口调用指向静态声明。缺失依赖、歧义、未解实参和回调保留候选或原因，不能据此断言运行时分派。
+- [宿主](prism-analysis-core/src/main/java/io/foliumprism/execution/protocol/JavaReceipt.java)按原始 UTF-16 区间核验声明名、调用表达式、调用方和同模块目标。图中同一行的重复调用分别建点，按 `CONTAINS` 查调用方，按 `JAVA_CALL` 正反查目标、判定和两端证据。插入空行不改变结构身份，删除调用后全量重建不再保留旧边。
+- 整文件语法失败与配置失败合并计入 `PARSE`。局部缺失依赖不抹除可核验的独立声明。当前覆盖可识别的方法体调用，局部类、匿名类、依赖转义才能识别的语法结构等保留缺口。继承替换和补充生成签名仅做受控验证，不推断 Lombok 成员、Spring 路由或远程调用。
+
+在仓库根目录运行专项测试。完整 `clean verify` 包含独立分装的混合槽位联验，macOS 受限应用另按[隔离复验说明](#worker-隔离与仓库准入)运行，使用虚构的 E01 双仓输入。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-worker '-Dtest=Java*Test,WorkerMainTest' test
+./mvnw -B -ntp -pl prism-analysis-core '-Dtest=Java*Test,WorkerProtocolTest,WorkerIsolationTest,RepositoryAdmissionTest,E01ProjectTest' test
 ```
 
 ### Core 包结构
