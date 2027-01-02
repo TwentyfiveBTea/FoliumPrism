@@ -25,6 +25,12 @@ final class DarwinNative {
     interface LibC extends Library, LibCAPI {
 
         int openat(int parent, byte[] name, int flags);
+        int openat(int parent, byte[] name, int flags, Object... mode);
+        int mkdirat(int parent, byte[] name, short mode);
+        int renameat(int source, byte[] oldName, int destination, byte[] newName);
+        int unlinkat(int parent, byte[] name, int flags);
+        long write(int fd, byte[] buffer, long count);
+        int fsync(int fd);
         int fstat(int fd, Stat stat);
         int fstatat(int parent, byte[] name, Stat stat, int flags);
         Pointer fdopendir(int fd);

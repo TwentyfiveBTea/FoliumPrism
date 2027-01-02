@@ -134,6 +134,46 @@ final class DarwinConstants {
     static final int S_IFLNK = 0120000;
 
     /**
+     * 只写方式打开配置临时文件
+     *
+     * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h">
+     *     Apple sys/fcntl.h — O_WRONLY</a>
+     */
+    static final int O_WRONLY = 0x0001;
+
+    /**
+     * 随目录打开取得共享锁
+     *
+     * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h">
+     *     Apple sys/fcntl.h — O_SHLOCK</a>
+     */
+    static final int O_SHLOCK = 0x0010;
+
+    /**
+     * 随目录打开取得独占锁
+     *
+     * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h">
+     *     Apple sys/fcntl.h — O_EXLOCK</a>
+     */
+    static final int O_EXLOCK = 0x0020;
+
+    /**
+     * 按指定权限创建文件
+     *
+     * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h">
+     *     Apple sys/fcntl.h — O_CREAT</a>
+     */
+    static final int O_CREAT = 0x0200;
+
+    /**
+     * 与创建标志合用时拒绝已有路径
+     *
+     * @see <a href="https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h">
+     *     Apple sys/fcntl.h — O_EXCL</a>
+     */
+    static final int O_EXCL = 0x0800;
+
+    /**
      * 仅供同包的文件访问实现静态引用
      */
     private DarwinConstants() {}
