@@ -1,5 +1,6 @@
 package io.foliumprism.workspace.configuration;
 
+import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.workspace.exception.WorkspaceException;
 
@@ -26,12 +27,14 @@ public final class WorkspaceRequest {
             Path.of("src/main/resources/application.yml"),
             Path.of("src/main/resources/application.yaml"));
 
+    private final long maximumRepositories;
     private final Path base;
     private final List<Path> roots;
     private final Path workspace;
     private final List<String> selection;
 
-    private WorkspaceRequest(Path base, List<Path> roots, Path workspace, List<String> selection) {
+    private WorkspaceRequest(Path base, List<Path> roots, Path workspace, List<String> selection, long maximum) {
+        this.maximumRepositories = maximum;
         this.base = base;
         this.roots = roots;
         this.workspace = workspace;
@@ -50,13 +53,21 @@ public final class WorkspaceRequest {
      */
     public static WorkspaceRequest create(Path base, List<Path> roots, Path workspace, List<String> selection)
             throws WorkspaceException {
+        return create(base, roots, workspace, selection, TaskBudget.defaults());
+    }
+
+    /**
+     * 由宿主传入本次发现额度，外置描述与直接路径共用仓库数量约束
+     */
+    public static WorkspaceRequest create(Path base, List<Path> roots, Path workspace, List<String> selection,
+                                          TaskBudget budget) throws WorkspaceException {
         if (roots == null || roots.isEmpty() != (workspace != null)) {
             throw new WorkspaceException(INVALID_INPUT, "roots", 0, 0);
         }
         if (selection == null || workspace == null && !selection.isEmpty()) {
             throw new WorkspaceException(INVALID_INPUT, "repo", 0, 0);
         }
-        int maximum = ResourceLimit.REPOSITORIES.maximum();
+        long maximum = budget.limit(ResourceLimit.REPOSITORIES);
         if (roots.size() > maximum || selection.size() > maximum) {
             throw new WorkspaceException(LIMIT_EXCEEDED, workspace == null ? "roots" : "repo", 0, 0);
         }
@@ -82,7 +93,7 @@ public final class WorkspaceRequest {
             }
             keys.add(key);
         }
-        return new WorkspaceRequest(base, List.copyOf(resolved), workspace, List.copyOf(keys));
+        return new WorkspaceRequest(base, List.copyOf(resolved), workspace, List.copyOf(keys), maximum);
     }
 
     /**
@@ -156,7 +167,7 @@ public final class WorkspaceRequest {
             throw new WorkspaceException(INVALID_INPUT, "workspace", 0, 0);
         }
         if (workspace != null) {
-            return WorkspaceYaml.read(yaml, workspace, selection);
+            return WorkspaceYaml.read(yaml, workspace, selection, maximumRepositories);
         }
         List<Repository> repositories = roots.stream().map(root -> new Repository(
                 root, null, "app", Path.of("src/main/java"), DEFAULT_CONFIG_FILES, true)).toList();

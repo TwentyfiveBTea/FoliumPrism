@@ -1,6 +1,5 @@
 package io.foliumprism.workspace.configuration;
 
-import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.model.Service;
 import io.foliumprism.workspace.exception.WorkspaceException;
 
@@ -50,7 +49,7 @@ final class WorkspaceYaml {
         return new WorkspaceException(INVALID_INPUT, "bindings", 0, 0);
     }
 
-    static WorkspaceDescription read(ByteBuffer bytes, Path workspace, List<String> selection)
+    static WorkspaceDescription read(ByteBuffer bytes, Path workspace, List<String> selection, long maximum)
             throws WorkspaceException {
         Map<String, YamlValue> fields = fields(bytes);
         fields.get("config_version").requireVersionOne();
@@ -66,7 +65,7 @@ final class WorkspaceYaml {
         if (capabilities.size() != 1 || !capabilities.getFirst().text().equals("e01.direct")) {
             throw fields.get("capabilities").invalid();
         }
-        Map<String, Repository> repositories = repositories(fields.get("repositories"), workspace);
+        Map<String, Repository> repositories = repositories(fields.get("repositories"), workspace, maximum);
         Map<String, String> bindings = new HashMap<>();
         List<YamlValue> mappings = fields.containsKey("bindings") ? fields.get("bindings").items() : List.of();
         for (YamlValue item : mappings) {
@@ -90,13 +89,13 @@ final class WorkspaceYaml {
                 fields.get("environment").key(), List.copyOf(repositories.values()), bindings, declared - repositories.size());
     }
 
-    private static Map<String, Repository> repositories(YamlValue values, Path workspace) throws WorkspaceException {
+    private static Map<String, Repository> repositories(YamlValue values, Path workspace, long maximum) throws WorkspaceException {
         Map<String, Repository> repositories = new TreeMap<>();
         List<YamlValue> items = values.items();
         if (items.isEmpty()) {
             throw values.invalid();
         }
-        if (items.size() > ResourceLimit.REPOSITORIES.maximum()) {
+        if (items.size() > maximum) {
             throw values.limitExceeded();
         }
         for (YamlValue item : items) {
