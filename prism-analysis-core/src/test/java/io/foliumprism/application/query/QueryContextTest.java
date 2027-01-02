@@ -1,5 +1,6 @@
 package io.foliumprism.application.query;
 
+import io.foliumprism.api.query.QueryLimits;
 import io.foliumprism.api.query.enums.QueryStatus;
 import io.foliumprism.api.query.exception.QueryException;
 import io.foliumprism.api.task.TaskBudget;
@@ -80,5 +81,17 @@ class QueryContextTest {
         assertEquals(QueryStatus.DENIED, assertThrows(QueryException.class, second::snapshot).status());
         grant.set(null);
         assertThrows(QueryException.class, second::check);
+    }
+
+    @Test
+    void explicitQueriesCannotBypassReaderCeilings() {
+        UUID grant = UUID.randomUUID();
+        QueryWorkspace host = new QueryWorkspace(version.workspace(), QueryLimits.defaults().withItems(15));
+        QueryAccess policy = new QueryAccess(version.workspace(), () -> grant, ignored -> true);
+        try (QuerySession reader = host.open(seal(List.of(workspace, repo), PROFILE, List.of()), policy)) {
+            assertDoesNotThrow(() -> reader.open());
+            assertEquals(QueryStatus.RESOURCE_LIMIT, assertThrows(QueryException.class,
+                    () -> reader.open(QueryLimits.defaults().withItems(16))).status());
+        }
     }
 }

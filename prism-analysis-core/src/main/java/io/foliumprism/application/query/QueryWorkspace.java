@@ -1,5 +1,6 @@
 package io.foliumprism.application.query;
 
+import io.foliumprism.api.query.QueryLimits;
 import io.foliumprism.api.query.exception.QueryException;
 import io.foliumprism.api.task.TaskReceipt;
 import io.foliumprism.api.task.enums.TaskState;
@@ -28,9 +29,18 @@ import static io.foliumprism.api.query.enums.QueryStatus.*;
 public final class QueryWorkspace {
 
     private final UUID workspace;
+    private final QueryLimits ceiling;
     private final CursorStore cursors = new CursorStore(System::nanoTime);
 
     public QueryWorkspace(UUID workspace) {
+        this(workspace, QueryLimits.maximum());
+    }
+
+    /**
+     * 受信宿主为独立图和已发布工程指定统一的只读上限
+     */
+    public QueryWorkspace(UUID workspace, QueryLimits ceiling) {
+        this.ceiling = Objects.requireNonNull(ceiling);
         this.workspace = Objects.requireNonNull(workspace);
     }
 
@@ -39,7 +49,7 @@ public final class QueryWorkspace {
      */
     public QuerySession open(QuerySnapshot snapshot, QueryAccess access) {
         requireWorkspace(access);
-        return new QuerySession(cursors, snapshot, access, null);
+        return new QuerySession(cursors, snapshot, access, ceiling, null);
     }
 
     /**
@@ -55,7 +65,7 @@ public final class QueryWorkspace {
                 throw new QueryException(DENIED);
             }
         }, access.visible(), access.cancelled(), System::nanoTime);
-        guard.check();
+        guard.bind(view, ceiling);
         SemanticGraph graph = project.graph();
         if (!workspace.equals(receipt.request().workspaceId()) || !workspace.equals(graph.version().workspace())
                 || !manifest.inputId().equals(graph.version().inputId())) {
@@ -70,10 +80,9 @@ public final class QueryWorkspace {
         }
         String profile = profile(graph, platformDigest, guard);
         QuerySnapshot snapshot = QuerySnapshot.seal(graph, manifest.scopeId(), profile, gaps, guard::check);
-        QuerySession session = new QuerySession(cursors, snapshot, access,
+        QuerySession session = new QuerySession(cursors, snapshot, access, ceiling,
                 new QuerySession.Local(receipt, manifest, evidence, view));
-        view.get();
-        guard.check();
+        guard.verify();
         return session;
     }
 

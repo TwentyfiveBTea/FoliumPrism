@@ -41,13 +41,17 @@ public final class QuerySession implements AutoCloseable {
 
     private static final List<String> KINDS = Stream.concat(Arrays.stream(RecordType.values()),
             Arrays.stream(EntityKind.values())).map(Enum::name).toList();
+    private final QueryLimits ceiling;
+    private final QueryLimits defaults;
     private final CursorStore cursors;
     private final UUID owner = UUID.randomUUID();
     private final QueryContext context;
     private final QueryAccess access;
     private volatile Local local;
 
-    QuerySession(CursorStore cursors, QuerySnapshot snapshot, QueryAccess access, Local local) {
+    QuerySession(CursorStore cursors, QuerySnapshot snapshot, QueryAccess access, QueryLimits ceiling, Local local) {
+        this.ceiling = ceiling;
+        this.defaults = ceiling.withItems(Math.min(ceiling.items(), QueryLimits.defaults().items()));
         this.cursors = cursors;
         this.context = new QueryContext(snapshot, access);
         this.access = access;
@@ -58,7 +62,7 @@ public final class QuerySession implements AutoCloseable {
      * 查看固定标识、支持类型、分析覆盖与本次读取视图，不重新分析项目
      */
     public QueryResponse open() {
-        return open(QueryLimits.defaults());
+        return open(defaults);
     }
 
     public QueryResponse open(QueryLimits limits) {
@@ -71,7 +75,7 @@ public final class QuerySession implements AutoCloseable {
     }
 
     public QueryResponse query(SearchQuery query) {
-        return query(query, QueryLimits.defaults(), null);
+        return query(query, defaults, null);
     }
 
     /**
@@ -82,7 +86,7 @@ public final class QuerySession implements AutoCloseable {
     }
 
     public QueryResponse trace(TraceQuery query) {
-        return trace(query, QueryLimits.defaults(), null);
+        return trace(query, defaults, null);
     }
 
     /**
@@ -126,7 +130,7 @@ public final class QuerySession implements AutoCloseable {
      * 原文仅从本任务的本机访问器读取。摘要授权与位置、片段授权互相独立
      */
     public QueryResponse evidence(String id, boolean snippet) {
-        return evidence(id, snippet, QueryLimits.defaults());
+        return evidence(id, snippet, defaults);
     }
 
     public QueryResponse evidence(String id, boolean snippet, QueryLimits limits) {
@@ -182,6 +186,12 @@ public final class QuerySession implements AutoCloseable {
     }
 
     private QueryGuard guard(QueryLimits limits) {
+        if (limits == null) {
+            throw new QueryException(INVALID_INPUT);
+        }
+        if (!ceiling.permits(limits)) {
+            throw new QueryException(RESOURCE_LIMIT);
+        }
         QueryGuard guard = new QueryGuard(context::check, access.visible(), access.cancelled(), System::nanoTime);
         guard.bind(this::view, limits);
         return guard;
