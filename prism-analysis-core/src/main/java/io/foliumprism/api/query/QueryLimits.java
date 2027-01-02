@@ -25,6 +25,18 @@ public record QueryLimits(int items, int nodes, int edges, int bytes, int visits
         return new QueryLimits(DEFAULT_ITEMS, MAX_NODES, MAX_EDGES, MAX_BYTES, MAX_VISITS, MAX_MILLIS);
     }
 
+    /**
+     * 现有查询协议的最大额度，独立于分析或导出允许的图规模
+     */
+    public static QueryLimits maximum() {
+        return defaults().withItems(MAX_ITEMS);
+    }
+
+    public boolean permits(QueryLimits request) {
+        return request.items <= items && request.nodes <= nodes && request.edges <= edges && request.bytes <= bytes
+                && request.visits <= visits && request.millis <= millis;
+    }
+
     public QueryLimits withItems(int size) {
         return new QueryLimits(size, nodes, edges, bytes, visits, millis);
     }

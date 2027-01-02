@@ -1,5 +1,7 @@
 package io.foliumprism.execution;
 
+import io.foliumprism.api.query.QueryLimits;
+import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.execution.policy.ExecutionPolicy;
 
 import java.time.Duration;
@@ -36,6 +38,8 @@ public final class ExecutionResources implements AutoCloseable {
             .inheritInheritableThreadLocals(false).name("prism-worker-io-", 1).factory();
 
     private final ExecutionPolicy policy;
+    private final TaskBudget grant;
+    private final QueryLimits queryLimits;
     private final ThreadFactory threads;
     private final ScheduledThreadPoolExecutor timer;
     private final Semaphore processing;
@@ -53,17 +57,51 @@ public final class ExecutionResources implements AutoCloseable {
      * 使用独立的守护定时线程，任务使用默认调度器上的虚拟线程
      */
     public ExecutionResources(ExecutionPolicy policy) {
-        this(policy, Thread.ofVirtual().inheritInheritableThreadLocals(false).factory(),
+        this(policy, TaskBudget.defaults());
+    }
+
+    /**
+     * 仅由受信宿主按已验收的资源范围创建，所有协调器共享同一授权上限
+     */
+    public ExecutionResources(ExecutionPolicy policy, TaskBudget grant) {
+        this(policy, grant, QueryLimits.maximum());
+    }
+
+    public ExecutionResources(ExecutionPolicy policy, TaskBudget grant, QueryLimits queryLimits) {
+        this(policy, grant, queryLimits, Thread.ofVirtual().inheritInheritableThreadLocals(false).factory(),
                 new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().inheritInheritableThreadLocals(false)
                         .daemon().name("prism-deadline").factory()));
     }
 
     ExecutionResources(ExecutionPolicy policy, ThreadFactory threads, ScheduledThreadPoolExecutor timer) {
+        this(policy, TaskBudget.defaults(), QueryLimits.maximum(), threads, timer);
+    }
+
+    private ExecutionResources(ExecutionPolicy policy, TaskBudget grant, QueryLimits queryLimits,
+                               ThreadFactory threads,
+                               ScheduledThreadPoolExecutor timer) {
+        this.grant = Objects.requireNonNull(grant);
+        this.queryLimits = Objects.requireNonNull(queryLimits);
         this.policy = Objects.requireNonNull(policy);
         this.threads = Objects.requireNonNull(threads);
         this.timer = Objects.requireNonNull(timer);
         timer.setRemoveOnCancelPolicy(true);
         processing = new Semaphore(policy.processingParallelism(), true);
+    }
+
+    /**
+     * 宿主上限独立于单次请求，构造更大的请求本身不产生授权
+     */
+    public TaskBudget grant() {
+        return grant;
+    }
+
+    public QueryLimits queryLimits() {
+        return queryLimits;
+    }
+
+    public boolean permits(TaskBudget request) {
+        return grant.covers(request);
     }
 
     static Thread communicationThread(Runnable work) {
@@ -159,7 +197,7 @@ public final class ExecutionResources implements AutoCloseable {
                 reap();
                 if (closed || released || owner != Thread.currentThread() || readingMemory != 0
                         || !reservations.contains(this) || workerReservation == this || bytes <= 0
-                        || bytes > MEMORY_BYTES.maximum() - reservedMemory) {
+                        || bytes > grant.limit(MEMORY_BYTES) - reservedMemory) {
                     return false;
                 }
                 try {
@@ -192,9 +230,27 @@ public final class ExecutionResources implements AutoCloseable {
 
     private boolean full(UUID workspace, Reservation replacing) {
         int count = active.size() + reservations.size() - (replacing == null ? 0 : 1);
-        long local = active.values().stream().filter(lease -> lease.workspace.equals(workspace)).count()
+        return count >= policy.maxInFlight() || localTasks(workspace, replacing) >= policy.maxPerWorkspace();
+    }
+
+    private long localTasks(UUID workspace, Reservation replacing) {
+        return active.values().stream().filter(lease -> lease.workspace.equals(workspace)).count()
                 + reservations.stream().filter(item -> item != replacing && item.workspace.equals(workspace)).count();
-        return count >= policy.maxInFlight() || local >= policy.maxPerWorkspace();
+    }
+
+    /**
+     * 同一时点的在途任务和预留字节，仅供评估，不能用作准入凭证
+     */
+    public record Usage(int tasks, int workspaceTasks, boolean workerBusy, long memory, long temporary,
+                        int availableSlots) {}
+
+    public synchronized Usage usage(UUID workspace) {
+        Objects.requireNonNull(workspace);
+        reap();
+        int total = active.size() + reservations.size();
+        int local = (int) localTasks(workspace, null);
+        int slots = Math.min(policy.maxInFlight() - total, policy.maxPerWorkspace() - local);
+        return new Usage(total, local, worker != null, reservedMemory, reservedTemp, closed ? 0 : slots);
     }
 
     /**
@@ -211,6 +267,17 @@ public final class ExecutionResources implements AutoCloseable {
      */
     public synchronized Lease tryAdmit(UUID workspace, UUID id, Runnable work, Runnable cancel, Runnable expired,
                                        Reservation reservation) {
+        return tryAdmit(workspace, id, work, cancel, expired, reservation, grant);
+    }
+
+    /**
+     * 准入与逐次预留共同约束任务上限，拒绝由调用者自行扩大宿主授权
+     */
+    public synchronized Lease tryAdmit(UUID workspace, UUID id, Runnable work, Runnable cancel, Runnable expired,
+                                       Reservation reservation, TaskBudget budget) {
+        if (!permits(budget)) {
+            throw new IllegalArgumentException("请求超出宿主资源范围");
+        }
         if (closed) {
             throw new RejectedExecutionException();
         }
@@ -232,7 +299,7 @@ public final class ExecutionResources implements AutoCloseable {
         }
         Thread thread = Objects.requireNonNull(threads.newThread(work));
         thread.setName("prism-task-" + id);
-        Lease lease = new Lease(workspace, thread, cancel, expired);
+        Lease lease = new Lease(workspace, thread, cancel, expired, budget);
         if (active.putIfAbsent(id, lease) != null) {
             throw new IllegalStateException("重复登记任务");
         }
@@ -306,11 +373,17 @@ public final class ExecutionResources implements AutoCloseable {
     }
 
     /**
+     * 宿主为同一任务累计预留的工作集与暂存字节
+     */
+    public record Allocation(long memory, long temporary) {}
+
+    /**
      * 单次尝试的资源凭据。启动失败或执行退出时归还，取消请求和任务终态不触发归还
      */
     public final class Lease {
 
         private final UUID workspace;
+        private final TaskBudget budget;
         private final Thread thread;
         private final Runnable cancel;
         private final Runnable expired;
@@ -319,7 +392,14 @@ public final class ExecutionResources implements AutoCloseable {
         private long memory;
         private long temp;
 
-        private Lease(UUID workspace, Thread thread, Runnable cancel, Runnable expired) {
+        public Allocation allocation() {
+            synchronized (ExecutionResources.this) {
+                return new Allocation(memory, temp);
+            }
+        }
+
+        private Lease(UUID workspace, Thread thread, Runnable cancel, Runnable expired, TaskBudget budget) {
+            this.budget = budget;
             this.workspace = workspace;
             this.thread = thread;
             this.cancel = cancel;
@@ -385,8 +465,9 @@ public final class ExecutionResources implements AutoCloseable {
                 boolean channel = workerOwner == thread && worker != null && !retiring && worker.onChannel()
                         && tempBytes == 0;
                 if (!owner && !channel || memoryBytes < 0 || tempBytes < 0
-                        || memoryBytes > MEMORY_BYTES.maximum() - reservedMemory
-                        || tempBytes > TEMP_BYTES.maximum() - reservedTemp) {
+                        || !budget.fits(MEMORY_BYTES, memory, memoryBytes) || !budget.fits(TEMP_BYTES, temp, tempBytes)
+                        || memoryBytes > grant.limit(MEMORY_BYTES) - reservedMemory
+                        || tempBytes > grant.limit(TEMP_BYTES) - reservedTemp) {
                     return false;
                 }
                 reservedMemory += memoryBytes;
