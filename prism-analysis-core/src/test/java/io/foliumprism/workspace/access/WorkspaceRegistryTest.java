@@ -103,6 +103,30 @@ class WorkspaceRegistryTest {
     }
 
     @Test
+    void freezesOnlyTheApprovedOutputAliasWithoutChangingIdentityOrRequestName() throws WorkspaceException {
+        Repository orders = repository(left, "orders");
+        WorkspaceDescription request = yaml(UUID.randomUUID(), orders);
+        Binding first = register(request);
+        assertEquals("订单服务", first.outputAlias("订单服务"));
+        assertTrue(first.commitOutputs("订单服务", Map.of(base.resolve("orders"), new OutputPlan.Owner(
+                request.workspaceId(), UUID.randomUUID()))));
+        Binding again = register(request);
+        assertEquals("订单服务", again.outputAlias("renamed"));
+        assertEquals(request, again.description());
+        assertEquals("demo", register(yaml(UUID.randomUUID(), orders)).outputAlias(null));
+        assertEquals("workspace", register(direct(right)).outputAlias(null));
+        WorkspaceDescription unsafe = new WorkspaceDescription(UUID.randomUUID(), "D:temp", "sample", "local",
+                List.of(orders), Map.of(), 0);
+        Binding fallback = register(unsafe);
+        assertThrows(WorkspaceException.class, () -> fallback.outputAlias("../outside"));
+        assertEquals("workspace", fallback.outputAlias(null));
+        WorkspaceDescription moved = yaml(request.workspaceId(), repository(right, "orders"));
+        Binding rebound = registry.rebind(moved, sources(moved), request.workspaceId(), List.of("orders"));
+        assertEquals("订单服务", rebound.outputAlias(null));
+        assertEquals(CHANGED, assertThrows(WorkspaceException.class, () -> first.outputAlias(null)).reason());
+    }
+
+    @Test
     void yamlOnlyBindsSelectedKeysAndVerifiesEachNewlyAuthorizedRoot() throws WorkspaceException {
         UUID id = UUID.randomUUID();
         Repository orders = repository(left, "orders");

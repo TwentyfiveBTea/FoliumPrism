@@ -1,5 +1,6 @@
 package io.foliumprism.workspace.access;
 
+import io.foliumprism.workspace.access.OutputPlan.Owner;
 import io.foliumprism.workspace.access.SecureFileAccess.Identity;
 import io.foliumprism.workspace.access.WorkspaceAccess.Root;
 import io.foliumprism.workspace.access.WorkspaceDiscovery.Source;
@@ -31,6 +32,9 @@ public final class WorkspaceRegistry {
     private final Map<Selection, UUID> paths = new HashMap<>();
     private final Map<Set<Identity>, UUID> physical = new HashMap<>();
     private final Map<UUID, Registration> registrations = new HashMap<>();
+    private final Map<UUID, String> outputAliases = new HashMap<>();
+    private final Map<Path, Owner> reservations = new HashMap<>();
+    private final Map<Path, List<Identity>> installed = new HashMap<>();
     private final Map<String, UUID> scopes = new HashMap<>();
 
     private record Selection(UUID principal, Path stateRoot, Set<Path> roots) {}
@@ -210,6 +214,93 @@ public final class WorkspaceRegistry {
 
         WorkspaceDescription description() {
             return description;
+        }
+
+        /**
+         * 仅选择候选别名，首次成功预留可读目录后才固定，既有工作区重绑仍复用它
+         * 未指定时只考虑受信描述的公开逻辑名，路径模式一律使用中性名称
+         */
+        String outputAlias(String requested) throws WorkspaceException {
+            synchronized (WorkspaceRegistry.this) {
+                check();
+                if (requested != null && !OutputPlan.validAlias(requested)) {
+                    throw new WorkspaceException(INVALID_INPUT);
+                }
+                String fallback = !version.direct() && OutputPlan.validAlias(description.name())
+                        ? description.name() : "workspace";
+                return outputAliases.getOrDefault(description.workspaceId(), requested == null ? fallback : requested);
+            }
+        }
+
+        List<Root> outputInputs(Path state) throws WorkspaceException {
+            check();
+            if (!stateRoot.equals(state)) {
+                throw new WorkspaceException(DENIED);
+            }
+            return description.repositories().stream().map(repo -> version.roots().get(repo.root()).root()).toList();
+        }
+
+        /**
+         * 以状态根和主体隔离登记，核验已有目录的完整身份链并读取归属
+         * 预留期间出现未确认的新目录同样拒绝，绝不根据目录名反推归属
+         */
+        Owner observedOutput(Path path, Owner owner, List<Identity> observed) throws WorkspaceException {
+            Path key = WorkspaceAccess.folded(path);
+            synchronized (WorkspaceRegistry.this) {
+                check();
+                if (!description.workspaceId().equals(owner.workspaceId())
+                        || !Objects.equals(installed.get(key), observed)) {
+                    throw new WorkspaceException(CHANGED);
+                }
+                return reservations.get(key);
+            }
+        }
+
+        /**
+         * 文件检查在锁外完成，别名和两层占位同时生效。遇到并发竞争需重新选择候选目录
+         */
+        boolean commitOutputs(String alias, Map<Path, Owner> pending) throws WorkspaceException {
+            synchronized (WorkspaceRegistry.this) {
+                check();
+                UUID id = description.workspaceId();
+                if (alias != null && !alias.equals(outputAliases.getOrDefault(id, alias))
+                        || pending.keySet().stream().anyMatch(reservations::containsKey)) {
+                    return false;
+                }
+                if (alias != null) {
+                    outputAliases.put(id, alias);
+                }
+                reservations.putAll(pending);
+                return true;
+            }
+        }
+
+        /**
+         * 未安装的运行级占位随尝试释放，共享的工作区目录仍由完整身份持有
+         */
+        void releaseOutput(Path path, UUID runId) {
+            Path key = WorkspaceAccess.folded(path);
+            synchronized (WorkspaceRegistry.this) {
+                if (!installed.containsKey(key)) {
+                    reservations.remove(key, new Owner(description.workspaceId(), runId));
+                }
+            }
+        }
+
+        /**
+         * 仅供受信安装方在独占创建后，凭同次取得的私有目录身份完成预留
+         * 已有登记不得更新或以另一个运行号确认，工作区层的运行号为空
+         */
+        void confirmOutput(Root created, UUID runId) throws WorkspaceException {
+            Path key = WorkspaceAccess.folded(created.request().path);
+            synchronized (WorkspaceRegistry.this) {
+                check();
+                Owner owner = new Owner(description.workspaceId(), runId);
+                if (!created.request().writable || !owner.equals(reservations.get(key)) || installed.containsKey(key)) {
+                    throw new WorkspaceException(CHANGED);
+                }
+                installed.put(key, List.copyOf(created.chain()));
+            }
         }
 
         void check() throws WorkspaceException {

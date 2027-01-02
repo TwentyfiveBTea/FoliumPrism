@@ -330,6 +330,10 @@ public final class WorkspaceDiscovery {
         return new InputPlan(workspace, registry, binding, files, budget);
     }
 
+    OutputPlan output() {
+        return output;
+    }
+
     WorkerIsolation.Session session() {
         return session;
     }
