@@ -219,12 +219,52 @@ class WorkerProtocolIT {
                 .map(item -> facts.declarations().get(item.declaration()).owner()).toList());
     }
 
+    /**
+     * 首尾两个 Java 文件需要在同一类型环境中解析，不能按旧文件额度拆成两次交接
+     */
+    @Test
+    void prismLinkPreservesCallsAcrossTwentyThousandSlots(@TempDir Path directory) throws Exception {
+        ProbeDistributionIT.checkStagedJars();
+        Slot caller = slot("0", "JAVA", "class Orders { void load(Products products) { products.read(); } }");
+        Slot target = slot("f", "JAVA", "class Products { void read() {} }");
+        Slot broken = slot("a", "JAVA", "class Broken {");
+        Slot invalid = slot("b", "JAVA", "class Invalid {");
+        List<Slot> slots = new ArrayList<>();
+        slots.add(caller);
+        slots.add(broken);
+        for (int i = 1; i <= 19_996; i++) {
+            slots.add(new Slot("file_%064x".formatted(i), "JAVA", UTF_8.encode("class Item" + i + " {}")));
+        }
+        slots.add(invalid);
+        slots.add(target);
+        Module module = Module.prismLink(UUID.randomUUID(), "module_" + "1".repeat(64), slots,
+                AnalysisPlan.forTask(true));
+        TaskBudget budget = TaskBudget.authorized(Map.of(ResourceLimit.FILES, 20_000L))
+                .with(ResourceLimit.DIAGNOSTICS, 1);
+        WorkerProtocol.Delivery result = analyze(directory, module, budget);
+        assertEquals(20_000, result.javaFacts().size());
+        assertTrue(result.javaFacts().get(broken.fileId()).failed());
+        assertTrue(result.javaFacts().get(invalid.fileId()).failed());
+        assertEquals(2, result.javaFacts().values().stream().filter(JavaFacts::failed).count());
+        JavaFacts.Call call = result.javaFacts().get(caller.fileId()).calls().getFirst();
+        assertEquals("", call.reason());
+        assertEquals(1, call.targets().size());
+        JavaFacts.Target destination = call.targets().getFirst();
+        assertEquals(target.fileId(), destination.file());
+        assertEquals("read", result.javaFacts().get(destination.file())
+                .declarations().get(destination.declaration()).name());
+    }
+
     private static WorkerProtocol.Delivery analyze(Path directory, Module module) throws Exception {
+        return analyze(directory, module, TaskBudget.defaults());
+    }
+
+    private static WorkerProtocol.Delivery analyze(Path directory, Module module, TaskBudget budget) throws Exception {
         AtomicReference<WorkerProtocol.Delivery> staged = new AtomicReference<>();
         try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
             WorkerProcess.run(resources, () -> start(directory), (fromWorker, toWorker) ->
                     staged.set(WorkerProtocol.analyze(module, fromWorker, toWorker, () -> {},
-                            TaskBudget.defaults(), bytes -> true)), () -> {},
+                            budget, bytes -> true)), () -> {},
                     TimeUnit.SECONDS.toNanos(15), TimeUnit.SECONDS.toNanos(2), 0);
         }
         return staged.get();
