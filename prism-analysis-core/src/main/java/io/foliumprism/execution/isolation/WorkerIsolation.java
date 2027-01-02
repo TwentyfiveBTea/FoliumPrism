@@ -34,6 +34,13 @@ import static java.nio.charset.StandardCharsets.UTF_8;
  */
 public final class WorkerIsolation {
 
+    /**
+     * 只检查运行平台和版本，不启动进程，不能替代逐次准入
+     */
+    public static boolean supportedPlatform() {
+        return WorkerRuntime.current().supported();
+    }
+
     @FunctionalInterface
     interface Runner {
 
@@ -88,6 +95,9 @@ public final class WorkerIsolation {
         if (resources == null || resources.isClosed() || !runtime.supported()) {
             throw new WorkspaceException(ISOLATION_UNAVAILABLE);
         }
+        if (!resources.permits(budget)) {
+            throw new TaskException(RESOURCE_LIMIT);
+        }
         String hash = digest.get();
         if (!validDigest(hash)) {
             throw new WorkspaceException(ISOLATION_UNAVAILABLE);
@@ -99,7 +109,7 @@ public final class WorkerIsolation {
         Module probe = Module.prismLink(UUID.randomUUID(), "module_" + probeId,
                 List.of(new Slot("file_" + probeId, "JAVA", bytes)), plan);
         try {
-            session.transfer(probe, () -> {});
+            session.analyze(probe, () -> {}, ignored -> true, true);
         } catch (TaskException failure) {
             switch (failure.code()) {
                 case DENIED, CANCELLED, RESOURCE_LIMIT, TIMEOUT, CLEANUP_TIMEOUT, INPUT_CHANGED -> throw failure;
@@ -123,6 +133,8 @@ public final class WorkerIsolation {
         private final long deadline;
         private volatile TaskCode stopped;
         private long logBytes;
+        private long inputBytes;
+        private long files;
 
         private Session(WorkerRuntime runtime, String hash, ExecutionResources resources,
                         TaskBudget budget, Runnable authority, long start, AnalysisPlan plan) {
@@ -165,6 +177,14 @@ public final class WorkerIsolation {
             }
         }
 
+        private synchronized void chargeInput(int count, int bytes) {
+            if (!budget.fits(FILES, files, count) || !budget.fits(INPUT_BYTES, inputBytes, bytes)) {
+                throw new TaskException(RESOURCE_LIMIT);
+            }
+            files += count;
+            inputBytes += bytes;
+        }
+
         private TaskException stop(TaskCode cause) {
             stopped = cause;
             return new TaskException(cause);
@@ -189,6 +209,13 @@ public final class WorkerIsolation {
          * 只在监督与授权复核均通过后交付同一模块的完整结果
          */
         public Delivery analyze(Module module, Runnable taskCheck, LongPredicate reserve) {
+            return analyze(module, taskCheck, reserve, false);
+        }
+
+        /**
+         * 预检探针仍接受单模块校验，但不占项目文件数与净输入额度
+         */
+        private Delivery analyze(Module module, Runnable taskCheck, LongPredicate reserve, boolean probe) {
             Runnable check = () -> {
                 taskCheck.run();
                 check();
@@ -197,6 +224,10 @@ public final class WorkerIsolation {
                 check.run();
                 if (module.capability() != null || !plan.versions().equals(module.plan().versions())) {
                     throw new TaskException(PROTOCOL_ERROR);
+                }
+                int bytes = module.checkedInputBytes(budget);
+                if (!probe) {
+                    chargeInput(module.slots().size(), bytes);
                 }
                 long moduleLimit = TimeUnit.MILLISECONDS.toNanos(budget.limit(MODULE_MILLIS));
                 long nanos = Math.min(deadline - System.nanoTime(), moduleLimit);

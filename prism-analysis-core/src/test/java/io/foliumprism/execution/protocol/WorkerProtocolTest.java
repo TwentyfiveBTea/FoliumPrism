@@ -3,6 +3,7 @@ package io.foliumprism.execution.protocol;
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.api.task.enums.TaskCode;
+import io.foliumprism.execution.capability.AnalysisPlan;
 import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.protocol.WorkerProtocol.Module;
 import io.foliumprism.execution.protocol.WorkerProtocol.Slot;
@@ -17,6 +18,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ReadOnlyBufferException;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -130,6 +132,24 @@ class WorkerProtocolTest {
             assertEquals(TaskCode.RESOURCE_LIMIT, failure.code());
             assertEquals(0, peer.requests.size());
         }
+    }
+
+    @Test
+    void expandedFileAllowanceRequiresBothPrismLinkAndAnAuthorizedBudget() throws IOException {
+        List<Slot> slots = new ArrayList<>();
+        for (int i = 0; i < 10_001; i++) {
+            slots.add(new Slot("file_%064x".formatted(i), "JAVA", UTF_8.encode(" ")));
+        }
+        UUID task = UUID.randomUUID();
+        assertThrows(IllegalArgumentException.class, () -> new Module(task, MODULE, slots));
+        Module module = Module.prismLink(task, MODULE, slots, AnalysisPlan.forTask(false));
+        ByteArrayOutputStream sent = new ByteArrayOutputStream();
+        WorkerException failure = assertThrows(WorkerException.class, () ->
+                WorkerProtocol.exchange(module, InputStream.nullInputStream(), sent, () -> {}));
+        assertEquals(TaskCode.RESOURCE_LIMIT, failure.code());
+        assertEquals(0, sent.size());
+        TaskBudget budget = TaskBudget.authorized(Map.of(ResourceLimit.FILES, 10_001L));
+        assertEquals(10_001, module.checkedInputBytes(budget));
     }
 
     @Test

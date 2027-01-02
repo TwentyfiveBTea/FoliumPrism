@@ -17,9 +17,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -172,6 +174,64 @@ class WorkerIsolationTest {
                 assertEquals(before, launched.size());
             }
         }
+    }
+
+    @Test
+    void aRequestCannotExceedTheHostGrantEvenBeforeTheProbe() {
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> fail("未经授权不能启动预检进程"));
+        TaskBudget budget = TaskBudget.authorized(Map.of(ResourceLimit.FILES, 10_001L));
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults())) {
+            assertEquals(RESOURCE_LIMIT, assertThrows(TaskException.class,
+                    () -> gate.open(resources, budget, () -> {})).code());
+        }
+    }
+
+    @Test
+    void rejectsOversizedModulesBeforeLaunchEvenWithAHigherTaskBudget() throws Exception {
+        TaskBudget budget = TaskBudget.authorized(Map.of(ResourceLimit.INPUT_BYTES, 256L * 1024 * 1024));
+        AtomicInteger launches = new AtomicInteger();
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> launches.incrementAndGet());
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults(), budget)) {
+            WorkerIsolation.Session session = gate.open(resources, budget, () -> {});
+            List<WorkerProtocol.Slot> slots = fullModule(0);
+            slots.add(new WorkerProtocol.Slot("file_" + "f".repeat(64), "JAVA", ByteBuffer.allocate(1)));
+            Module oversized = Module.prismLink(UUID.randomUUID(), "module_" + "1".repeat(64), slots, session.plan());
+            assertEquals(RESOURCE_LIMIT, assertThrows(TaskException.class, () -> session.transfer(oversized, () -> {})).code());
+            assertEquals(RESOURCE_LIMIT, assertThrows(TaskException.class, session::check).code());
+            assertEquals(1, launches.get());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ResourceLimit.class, names = {"FILES", "INPUT_BYTES"})
+    void countsModulesAgainstOneTaskBudgetWithoutChargingTheProbe(ResourceLimit limit) throws Exception {
+        TaskBudget budget = TaskBudget.authorized(Map.of(ResourceLimit.INPUT_BYTES, 256L * 1024 * 1024))
+                .with(ResourceLimit.FILES, limit == ResourceLimit.FILES ? 128 : 129);
+        AtomicInteger launches = new AtomicInteger();
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> launches.incrementAndGet());
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults(), budget)) {
+            WorkerIsolation.Session session = gate.open(resources, budget, () -> {});
+            UUID task = UUID.randomUUID();
+            session.transfer(Module.prismLink(task, "module_" + "1".repeat(64), fullModule(0), session.plan()), () -> {});
+            session.transfer(Module.prismLink(task, "module_" + "2".repeat(64), fullModule(64), session.plan()), () -> {});
+            ByteBuffer extra = ByteBuffer.allocate(limit == ResourceLimit.FILES ? 0 : 1);
+            Module over = Module.prismLink(task, "module_" + "3".repeat(64),
+                    List.of(new WorkerProtocol.Slot("file_" + "f".repeat(64), "JAVA", extra)), session.plan());
+            assertEquals(RESOURCE_LIMIT, assertThrows(TaskException.class, () -> session.transfer(over, () -> {})).code());
+            assertEquals(3, launches.get());
+        }
+    }
+
+    /**
+     * 共用只读缓冲区模拟 128 MiB 的逻辑输入，预算按文件分别计量
+     */
+    private List<WorkerProtocol.Slot> fullModule(int offset) {
+        ByteBuffer source = ByteBuffer.allocate(2 * 1024 * 1024).asReadOnlyBuffer();
+        List<WorkerProtocol.Slot> slots = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            slots.add(new WorkerProtocol.Slot("file_%064x".formatted(offset + i), "JAVA", source));
+        }
+        return slots;
     }
 
     @Test

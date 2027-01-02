@@ -56,6 +56,12 @@ public final class WorkerProtocol {
      */
     private static final int CHUNK = 128 * 1024 / 4 * 3;
 
+    /**
+     * 单个受限进程始终只接收一个完整模块，独立于宿主可授权的任务总输入量
+     */
+    public static final int MAX_MODULE_INPUT_BYTES = 128 * 1024 * 1024;
+    private static final int MAX_MODULE_FILES = 20_000;
+
     private final WorkerCapability capability;
     private final AnalysisPlan plan;
     private final InputStream responses;
@@ -157,8 +163,9 @@ public final class WorkerProtocol {
             if (capability != null && !capability.plan().versions().equals(plan.versions())) {
                 throw new IllegalArgumentException("旧协议能力与提取计划不一致");
             }
-            if (!MODULE.matcher(moduleId).matches()
-                    || slots.isEmpty() || slots.size() > FILES.maximum()) {
+            long maxFiles = capability == null ? FILES.ceiling() : FILES.maximum();
+            long maxBytes = capability == null ? INPUT_BYTES.ceiling() : MAX_MODULE_INPUT_BYTES;
+            if (!MODULE.matcher(moduleId).matches() || slots.isEmpty() || slots.size() > maxFiles) {
                 throw new IllegalArgumentException("无效的工作进程模块");
             }
             slots = List.copyOf(slots);
@@ -166,10 +173,29 @@ public final class WorkerProtocol {
             long total = 0;
             for (Slot slot : slots) {
                 total += slot.content.remaining();
-                if (!ids.add(slot.fileId) || total > INPUT_BYTES.maximum()) {
+                if (!ids.add(slot.fileId) || total > maxBytes) {
                     throw new IllegalArgumentException("输入重复或超过总量");
                 }
             }
+        }
+
+        /**
+         * 在启动进程前及发送握手前分别核对实际槽位与有效预算
+         *
+         * @param budget 宿主确认的有效任务预算
+         * @return 本模块的净输入字节数
+         * @throws WorkerException 超过任务或单进程上限
+         */
+        public int checkedInputBytes(TaskBudget budget) throws WorkerException {
+            withinBudget(slots.size() <= MAX_MODULE_FILES && slots.size() <= budget.limit(FILES));
+            int total = 0;
+            for (Slot slot : slots) {
+                int length = slot.content.remaining();
+                withinBudget(length <= budget.limit("JAVA".equals(slot.kind) ? JAVA_BYTES : CONFIG_BYTES)
+                        && budget.fits(INPUT_BYTES, total, length) && length <= MAX_MODULE_INPUT_BYTES - total);
+                total += length;
+            }
+            return total;
         }
     }
 
@@ -209,7 +235,7 @@ public final class WorkerProtocol {
     }
 
     /**
-     * 按收紧的任务预算逐帧交接，发送封口后关闭写端，核对尾帧并等待读端 EOF
+     * 按有效任务预算逐帧交接，发送封口后关闭写端，核对尾帧并等待读端 EOF
      * 只有本方法成功且进程管理者确认正常退出，交接才算完成。进程管理者同时负责超时、撤权中断和回收
      *
      * @param check 宿主对任务权限、策略及期限的检查，运行时异常原样传播
@@ -245,7 +271,7 @@ public final class WorkerProtocol {
     public static Delivery analyze(Module module, InputStream fromWorker, OutputStream toWorker,
                                    Runnable check, TaskBudget budget, LongPredicate reserve) throws IOException {
         try {
-            return new WorkerProtocol(module, fromWorker, toWorker, check, budget).transfer(module.slots, reserve);
+            return new WorkerProtocol(module, fromWorker, toWorker, check, budget).transfer(module, reserve);
         } catch (WorkerException failure) {
             throw new WorkerException(failure.code());
         } catch (IOException failure) {
@@ -253,16 +279,10 @@ public final class WorkerProtocol {
         }
     }
 
-    private Delivery transfer(List<Slot> slots, LongPredicate reserve) throws IOException {
+    private Delivery transfer(Module module, LongPredicate reserve) throws IOException {
         check.run();
-        withinBudget(slots.size() <= budget.limit(FILES));
-        int total = 0;
-        for (Slot slot : slots) {
-            int length = slot.content.remaining();
-            withinBudget(length <= budget.limit("JAVA".equals(slot.kind) ? JAVA_BYTES : CONFIG_BYTES)
-                    && budget.fits(INPUT_BYTES, total, length));
-            total += length;
-        }
+        int total = module.checkedInputBytes(budget);
+        List<Slot> slots = module.slots;
         Map<String, Object> contract = capability == null ? PrismLink.handshake(plan)
                 : Map.of("worker_protocol", VERSION, "capability", capability.name());
         Map<String, Object> hello = new TreeMap<>(contract);
