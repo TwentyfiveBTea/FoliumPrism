@@ -48,7 +48,8 @@ public final class WorkerMain {
     private static final int MAX_FRAME_BYTES = 1024 * 1024;
     private static final int MAX_INPUT_BYTES = 128 * 1024 * 1024;
     private static final int MAX_DIAGNOSTICS = 5_000;
-    private static final int MAX_FILES = 10_000;
+    private static final int MAX_FILES = 20_000;
+    private static final int LEGACY_MAX_FILES = 10_000;
     private static final int JAVA_BYTES = 2 * 1024 * 1024;
     private static final int CONFIG_BYTES = 256 * 1024;
     static final Map<String, Integer> INPUT_LIMITS = Map.of("JAVA", JAVA_BYTES, "YAML", CONFIG_BYTES,
@@ -154,7 +155,8 @@ public final class WorkerMain {
                 selected.keySet().stream().sorted().map(id -> List.of(id, selected.get(id).version())).toList()), null);
         Map<?, ?> begin = receive("BEGIN", 2);
         int count = number(begin, "files");
-        require(count > 0 && count <= MAX_FILES && number(begin, "language") == 21);
+        int fileLimit = legacy == null ? MAX_FILES : LEGACY_MAX_FILES;
+        require(count > 0 && count <= fileLimit && number(begin, "language") == 21);
         Set<String> files = new HashSet<>();
         List<Slot> slots = new ArrayList<>(count);
         int remaining = byteLimit;

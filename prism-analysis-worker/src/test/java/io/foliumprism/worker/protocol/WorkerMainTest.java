@@ -296,6 +296,23 @@ class WorkerMainTest {
         }
     }
 
+    /**
+     * 合法数量允许进入首个槽位并接受取消，超量时必须在读取槽位前拒绝
+     */
+    @Test
+    void checksFileLimitsIndependentlyForPrismLinkAndLegacy() {
+        String cancel = """
+                {"channel":"%s","module":"%s","seq":3,"task":"%s","type":"CANCEL"}
+                """.formatted(CHANNEL, MODULE, TASK);
+        for (String handshake : List.of(hello("[]"), HELLO)) {
+            int limit = handshake.equals(HELLO) ? 10_000 : 20_000;
+            String exact = BEGIN.replace("\"files\":1", "\"files\":" + limit);
+            String over = BEGIN.replace("\"files\":1", "\"files\":" + (limit + 1));
+            assertThrows(InterruptedIOException.class, () -> exchange(handshake + exact + cancel));
+            assertThrowsExactly(IOException.class, () -> exchange(handshake + over + cancel));
+        }
+    }
+
     @Test
     void prismLinkStillRequiresACompleteUninterruptedSeal() throws IOException {
         String hello = hello("[[\"JAVA\",1]]");
