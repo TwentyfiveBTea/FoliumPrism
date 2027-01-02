@@ -192,4 +192,15 @@ class GraphTest {
     private SemanticGraph build(List<SemanticRecord> records) {
         return SemanticGraph.build(version, records, TaskBudget.defaults(), () -> {});
     }
+
+    @Test
+    void graphUsageFollowsUniqueAcceptedRowsAndChargedBytes() {
+        List<Long> charges = new ArrayList<>();
+        SemanticGraph graph = SemanticGraph.assemble(version, add -> List.of(workspace, repo, repo).forEach(add),
+                TaskBudget.defaults(), () -> {}, charges::add);
+        assertEquals(2, graph.usage().records());
+        assertEquals(0, graph.usage().relations());
+        assertEquals(2, charges.size());
+        assertEquals(charges.getFirst() + charges.getLast(), graph.usage().chargedBytes());
+    }
 }

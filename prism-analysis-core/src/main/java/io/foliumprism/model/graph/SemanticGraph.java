@@ -41,6 +41,12 @@ public final class SemanticGraph {
 
     private record Input(String id, Dimension dimension) {}
 
+    /**
+     * 包含投影关系的去重计量。字节仅指图构建阶段的规范负载
+     */
+    public record Usage(int records, int relations, long chargedBytes) {}
+
+    private final Usage usage;
     private final ModelVersion version;
     private final List<ModelDiagnostic> diagnostics = new ArrayList<>();
     private final Map<String, List<SemanticRecord>> diagnosticsBySubject = new HashMap<>();
@@ -78,10 +84,12 @@ public final class SemanticGraph {
     public static SemanticGraph assemble(ModelVersion version, Contributions inputs, TaskBudget budget,
                                          Runnable check, LongPredicate reserve) {
         GraphBuilder builder = new GraphBuilder(Objects.requireNonNull(version), budget, check, reserve);
-        return new SemanticGraph(version, builder.collect(inputs), budget, builder::checkpoint);
+        return new SemanticGraph(version, builder.collect(inputs), budget, builder::checkpoint, builder.usage());
     }
 
-    private SemanticGraph(ModelVersion version, Map<String, SemanticRecord> records, TaskBudget budget, Runnable check) {
+    private SemanticGraph(ModelVersion version, Map<String, SemanticRecord> records, TaskBudget budget,
+                          Runnable check, Usage usage) {
+        this.usage = usage;
         this.version = version;
         this.records = records;
         for (SemanticRecord record : records.values()) {
@@ -110,6 +118,10 @@ public final class SemanticGraph {
 
     private static <K, V> void add(Map<K, List<V>> index, K key, V value) {
         index.computeIfAbsent(key, ignored -> new ArrayList<>(1)).add(value);
+    }
+
+    public Usage usage() {
+        return usage;
     }
 
     public ModelVersion version() {

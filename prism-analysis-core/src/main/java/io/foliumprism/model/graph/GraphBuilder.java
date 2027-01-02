@@ -73,6 +73,10 @@ final class GraphBuilder {
         return records;
     }
 
+    SemanticGraph.Usage usage() {
+        return new SemanticGraph.Usage(records.size(), relations, bytes);
+    }
+
     private void receive(SemanticRecord record, Thread owner, List<SemanticRecord> decisions) {
         checkRejection();
         try {
