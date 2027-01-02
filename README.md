@@ -185,7 +185,7 @@ Core 在打开目标目录前用一字节受控输入预检。每个模块使用
 - [单值判定](prism-analysis-core/src/main/java/io/foliumprism/resolution/Decision.java)依次检查冲突、无可行目标、条件不足或选择不唯一、依据充分。对应状态为 `CONFLICT`、`UNRESOLVED`、`CANDIDATE`、`RESOLVED`。确认只适用于本次静态输入。排除理由可查，排除项不产生边。
 - [推导依据](prism-analysis-core/src/main/java/io/foliumprism/model/Basis.java)记录规则版本、直接证据和使用过的修订维度。图会检查对象归属、引用闭合、文件指纹及依据环。方法可以递归，推导不能循环自证。
 - [直接证据](prism-analysis-core/src/main/java/io/foliumprism/model/evidence/SourceEvidence.java)仅保留定位信息。回源须另行授权并核对同版文件，当前只允许返回符合披露规则的简单 Java 调用表达式。配置、人工绑定和无法安全判断的内容不提供片段。
-- 建图在任务内串行执行，复用任务预算和取消检查。最多 30 万条记录，其中关系最多 10 万条，每个判定最多 1,000 个选项。超限拒绝建图。诊断仅限制展示条数，分类总数保留。
+- 建图在任务内串行执行，复用任务预算和取消检查。默认最多 30 万条记录，其中关系默认最多 10 万条，每个判定最多 1,000 个选项。超限拒绝建图。诊断仅限制展示条数，分类总数保留。
 
 在仓库根目录运行步骤 06 专项测试。
 
@@ -298,6 +298,25 @@ Core 在打开目标目录前用一字节受控输入预检。每个模块使用
 
 完整构建后按[隔离复验说明](#worker-隔离与仓库准入)运行本机对照。[查询联验](prism-analysis-worker/src/test/native/macos/QueryTrial.java)使用独立临时语料，覆盖反查、删除调用、缩小页长、取得片段和源码变更后拒绝交付原文。
 
+### 资源预算与输出命名
+
+步骤 12-A 在 Core 中提供宿主配置、清单评估和按任务计量。当前公开 CLI 仍只提供自检。
+
+- [ConfigurationManager](prism-analysis-core/src/main/java/io/foliumprism/configuration/ConfigurationManager.java) 支持逐项列出、读取、设置、删除和校验。优先级从高到低为本次参数、工作区会话、全局配置、内置策略。本次参数不写盘。全局层只访问已授权主目录中的 `~/.foliumprism/config.yaml`，当前支持 macOS 本机 APFS。工作区覆盖仅保存在同一宿主会话中。
+- [BudgetPlanner](prism-analysis-core/src/main/java/io/foliumprism/application/budget/BudgetPlanner.java) 先检查宿主授权和可用资源。独立评估可对获准的扫描清单调用 `ProjectScale.measure` 和 `estimate`，无需读取源码正文。分析时用 `discovery()` 创建请求，将同一规划器传给 `startProject`，由任务根据自己的清单固定后续额度。需要重试时传入可重新采样的 `Probe`。原任务保留原评估，重试沿用原配置并复核资源。
+- `auto` 默认按完整清单的仓库数、枚举数、文件数和净输入量各留 25% 余量，受宿主授权约束。`conservative` 对未指定的规模项使用默认值的一半，`custom` 沿用固定默认值。显式超额拒绝。扩大默认值需要受信宿主授权。单文件、单模块、候选、隔离和查询仍独立限额。
+- `budgetResult` 提供本次评估，`usage` 和 `SemanticGraph.usage` 分别提供宿主预留与图记录计量。[BudgetCalibration](prism-analysis-core/src/main/java/io/foliumprism/application/budget/BudgetCalibration.java) 使用同类完整样本估算记录、关系、预留和耗时。缺少样本、规模差异过大或清单有缺口时返回空。预留字节与进程实际内存分开统计。
+- 默认 `readable` 预留形如 `~/.foliumprism/outputs/orders_9j2abdrls0/2027-01-02_03-04-05_tjbwk8bt33/` 的目录。两层分别从完整 UUIDv4 的小写 Base36 编码取末 10 位。确认不同身份发生短码冲突后，逐级扩展到 12、16、20、25 位。未知归属拒绝。可选择 `uuid` 两级完整标识或显式目的地。当前仅预检和会话内预留，PrismExchange 交换协议的 PrismPack 目录包写出留给步骤 13。
+
+步骤 12-A 通过了 981 项 Maven 测试、两轮受限进程对照和两项独立规模试验。两轮各有 33 张语义图与历史摘要一致。在 22 份同类留出样本上，自动预算的记录数、关系数、累计预留字节和耗时平均绝对百分比误差分别为 2.46%、10.54%、3.18% 和 3.44%。单例关系数误差最高达 33.33%，预测仅供规划参考。
+
+以下试验分别验证大于默认窗口的输入冻结和语义图装配。输入采用空白文件，图采用合成事实，不能据此推断实际项目的解析容量。
+
+```sh
+./mvnw -B -ntp -pl prism-analysis-core -Dtest=InputScaleTrial test
+./mvnw -B -ntp -pl prism-analysis-core -Dtest=GraphScaleTrial -DargLine=-Xmx512m test
+```
+
 ### Core 包结构
 
 以 [`io.foliumprism`](prism-analysis-core/src/main/java/io/foliumprism) 为根包，按功能域组织代码。异常和枚举分别放在所属功能域的 `exception` 和 `enums` 子包。
@@ -307,6 +326,8 @@ Core 在打开目标目录前用一字节受控输入预检。每个模块使用
 | `api` | Java 自检入口 | `EngineProbe` |
 | `api.task`、`api.task.enums` | 请求、回执、预算、诊断及状态约束 | `AnalysisRequest`、`TaskReceipt`、`TaskBudget`、`Diagnostic`、`TaskState` |
 | `api.query`、`api.query.enums`、`api.query.exception` | 只读请求、响应、预算和状态 | `SearchQuery`、`TraceQuery`、`QueryLimits`、`QueryResponse`、`QueryStatus`、`QueryException` |
+| `application.budget` | 资源探测、清单评估和经验校准 | `HostCapacity`、`BudgetPlanner`、`BudgetPlan`、`BudgetCalibration` |
+| `configuration` | 宿主配置与分层覆盖 | `ConfigurationManager`、`Settings`、`SettingsYaml` |
 | `application.query` | 固定版本、核验权限、计量、分页和交付 | `QueryWorkspace`、`QuerySnapshot`、`QueryAccess`、`QuerySession` |
 | `query`、`query.search`、`query.trace`、`query.evidence` | 逐项检索、双向遍历及证据披露 | `ResultStream`、`GraphSearch`、`GraphTrace`、`EvidenceReader` |
 | `application.task` | 登记、调度、计量、取消、校验与生效决定 | `TaskCoordinator`、`TaskRun`、`TaskSource` |
