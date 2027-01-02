@@ -1,5 +1,6 @@
 package io.foliumprism.workspace.git;
 
+import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.workspace.exception.WorkspaceException;
 import org.eclipse.jgit.errors.CorruptObjectException;
 
@@ -73,9 +74,17 @@ public record GitState(String vcs, String revision, Boolean dirty, List<List<Str
      */
     public static GitState inspect(Metadata metadata, Map<String, ByteBuffer> inputs, Predicate<String> selected)
             throws WorkspaceException {
+        return inspect(metadata, inputs, selected, TaskBudget.defaults());
+    }
+
+    /**
+     * Git 路径集合遵从当次枚举及文件额度，松散对象解压等安全限制独立保留
+     */
+    public static GitState inspect(Metadata metadata, Map<String, ByteBuffer> inputs, Predicate<String> selected,
+                                   TaskBudget budget) throws WorkspaceException {
         metadata.check();
         try {
-            return new GitInspection(metadata, selected).inspect(inputs);
+            return new GitInspection(metadata, selected, budget).inspect(inputs);
         } catch (CorruptObjectException | CharacterCodingException | DataFormatException malformed) {
             metadata.check();
             return unknown();

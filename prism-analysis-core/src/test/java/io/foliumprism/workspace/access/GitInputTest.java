@@ -2,6 +2,7 @@ package io.foliumprism.workspace.access;
 
 import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.workspace.configuration.WorkspaceRequest;
+import io.foliumprism.workspace.discovery.ProjectScale;
 import io.foliumprism.workspace.exception.WorkspaceException;
 import io.foliumprism.workspace.input.InputManifest;
 import io.foliumprism.workspace.policy.DiscoveryPolicy;
@@ -30,6 +31,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.zip.DeflaterOutputStream;
 
+import static io.foliumprism.api.task.enums.ResourceLimit.ENTRIES;
 import static io.foliumprism.api.task.enums.ResourceLimit.JAVA_BYTES;
 import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.CHANGED;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -56,6 +58,25 @@ class GitInputTest extends WorkspaceDirectories {
         source = input.resolve(SOURCE);
         Files.createDirectories(source.getParent());
         Files.writeString(source, "class Order {}");
+    }
+
+    @Test
+    void reducingSourceCountsDoesNotChangeTheGitRevisionOrInputId() throws Exception {
+        commit();
+        SecureFileAccess files = FileAccessProvider.current();
+        InputManifest original = freeze(files, true);
+        InputManifest measured = preparePlan(files, true).freeze(new InputPlan.Progress() {
+
+            @Override
+            public void check(int enumerated, int included) {}
+
+            @Override
+            public TaskBudget measured(ProjectScale scale, TaskBudget ceiling) {
+                return ceiling.with(ENTRIES, 2);
+            }
+        }).manifest();
+        assertEquals("GIT", repository(measured).get("vcs").stringValue());
+        assertEquals(original.inputId(), measured.inputId());
     }
 
     @Test
@@ -213,12 +234,16 @@ class GitInputTest extends WorkspaceDirectories {
     }
 
     private InputManifest freeze(SecureFileAccess files, boolean authorized) throws WorkspaceException {
+        return preparePlan(files, authorized).freeze((entries, included) -> {}).manifest();
+    }
+
+    private InputPlan preparePlan(SecureFileAccess files, boolean authorized) throws WorkspaceException {
         DiscoveryPolicy policy = new DiscoveryPolicy(Set.of(input), Set.of(), null,
                 authorized ? Set.of(input) : Set.of());
         WorkspaceRequest request = WorkspaceRequest.create(directory, List.of(input), null, List.of());
         OutputPlan plan = OutputPlan.create(directory, directory, output, scratch, Path.of("result"));
         return WorkspaceDiscovery.prepare(request, policy, TaskBudget.defaults(), plan, files)
-                .register(registry).freeze((entries, included) -> {}).manifest();
+                .register(registry);
     }
 
     private static JsonNode repository(InputManifest manifest) {

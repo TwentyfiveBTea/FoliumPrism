@@ -14,6 +14,7 @@ import io.foliumprism.workspace.access.WorkspaceDiscovery.Source;
 import io.foliumprism.workspace.access.WorkspaceDiscovery.Survey;
 import io.foliumprism.workspace.discovery.DiscoveryInventory;
 import io.foliumprism.workspace.discovery.DiscoveryResult;
+import io.foliumprism.workspace.discovery.ProjectScale;
 import io.foliumprism.workspace.discovery.DiscoveryResult.File;
 import io.foliumprism.workspace.discovery.DiscoveryResult.Project;
 import io.foliumprism.workspace.exception.WorkspaceException;
@@ -45,13 +46,13 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
     private static final long GIT_WORK_BYTES = 16L * 1024 * 1024;
     private static final long CHANGE_OVERHEAD_BYTES = 512;
     private static final long PATH_WORK_BYTES_PER_CHAR = 16;
-    private static final long FILE_OVERHEAD_BYTES = 2048;
-    private static final long JAVA_WORK_BYTES_PER_SOURCE_BYTE = 10;
 
     private final WorkspaceDiscovery workspace;
     private final SecureFileAccess files;
     private final WorkspaceRegistry.Binding binding;
-    private final TaskBudget budget;
+    // Git 树和索引还含未纳入分析的条目，不能按纳入的源码规模缩减遍历额度
+    private final TaskBudget discoveryBudget;
+    private TaskBudget budget;
     private final InputPlan.Progress progress;
     private final Map<File, InputSnapshot> snapshots = new HashMap<>();
     private final Map<File, FileFingerprint> fingerprints = new HashMap<>();
@@ -66,6 +67,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
         this.workspace = workspace;
         this.files = files;
         this.binding = binding;
+        this.discoveryBudget = budget;
         this.budget = budget;
         this.progress = progress;
     }
@@ -92,7 +94,14 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
         if (inventory.files().isEmpty()) {
             return new InputPlan.Prepared(new InputPlan.Result(inventory, null), null);
         }
-        reserveCopies(identify && workspace.session() != null);
+        ProjectScale scale = ProjectScale.measure(inventory);
+        TaskBudget effective = progress.measured(scale, budget);
+        if (!budget.covers(effective) || scale.files() > effective.limit(FILES)
+                || scale.inputBytes() > effective.limit(INPUT_BYTES)) {
+            throw new WorkspaceException(RESOURCE_LIMIT);
+        }
+        budget = effective;
+        reserveCopies(scale, identify && workspace.session() != null);
         Map<Project, Version> before = new HashMap<>();
         for (Project project : inventory.projects()) {
             before.put(project, observe(project, first).version());
@@ -252,7 +261,7 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
                 }
             });
         }
-        return metadata.observe(authorized, inputs, budget.limit(DIRECTORY_DEPTH), this::reserveGit);
+        return metadata.observe(authorized, inputs, discoveryBudget, this::reserveGit);
     }
 
     private void reserveGit() throws WorkspaceException {
@@ -281,22 +290,15 @@ final class InputFreeze implements DiscoveryInventory.Progress, ProjectIndex.Pro
     /**
      * 纳入净字节只计一次。预留副本、清单、解码和逐个复读的峰值空间，串行复用 Git 工作集
      */
-    private void reserveCopies(boolean analyze) throws WorkspaceException {
-        long bytes = inventory.bytes();
-        long largest = 0;
-        long largestJava = 0;
-        for (File file : inventory.files()) {
-            largest = Math.max(largest, file.bytes());
-            if (analyze && file.inclusion().isJavaSource()) {
-                largestJava = Math.max(largestJava, file.bytes());
-            }
-            bytes += FILE_OVERHEAD_BYTES + PATH_WORK_BYTES_PER_CHAR * file.path().length();
-        }
-        // Java 回执按文件串行核对，额外预留原文、括号索引与证据定位工作集
-        bytes += 4 * largest + JAVA_WORK_BYTES_PER_SOURCE_BYTE * largestJava;
+    private void reserveCopies(ProjectScale scale, boolean analyze) throws WorkspaceException {
+        long bytes = scale.copyReservation(analyze);
         if (!reserve(bytes)) {
             throw new WorkspaceException(RESOURCE_LIMIT);
         }
+    }
+
+    TaskBudget effectiveBudget() {
+        return budget;
     }
 
     private void checkpoint() throws WorkspaceException {

@@ -10,12 +10,15 @@ import io.foliumprism.workspace.access.WorkspaceDiscovery.Source;
 import io.foliumprism.workspace.configuration.WorkspaceDescription;
 import io.foliumprism.workspace.discovery.DiscoveryInventory;
 import io.foliumprism.workspace.discovery.DiscoveryResult;
+import io.foliumprism.workspace.discovery.ProjectScale;
+import io.foliumprism.workspace.enums.OutputNaming;
 import io.foliumprism.workspace.exception.WorkspaceException;
 import io.foliumprism.workspace.input.FileFingerprint.Field;
 import io.foliumprism.workspace.input.InputManifest;
 import io.foliumprism.workspace.project.ProjectIndex;
 
 import java.nio.file.Path;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +40,13 @@ public final class InputPlan {
          * 发现完整结束时保留确定的纳入数，后续失败也不依赖结果清单计算总数
          */
         default void discovered(int total) {}
+
+        /**
+         * 本次发现后、首次内容读取前固定后续额度，调用者只能收紧原有上限
+         */
+        default TaskBudget measured(ProjectScale scale, TaskBudget ceiling) {
+            return ceiling;
+        }
 
         default void reading(int project, long bytes) {}
 
@@ -89,6 +99,20 @@ public final class InputPlan {
     }
 
     /**
+     * 在读取项目之前确认实际派生位置，全程持有运行级占位。当前阶段不创建产物
+     */
+    public Analysis identifyPlanned(Progress progress, UUID runId, ExecutionResources resources, OutputNaming naming)
+            throws WorkspaceException, InterruptedException {
+        checkBinding();
+        Path output = workspace.output().withNaming(naming).reserve(files, binding, runId, LocalDateTime.now(), null);
+        try {
+            return identify(progress, runId, resources);
+        } finally {
+            binding.releaseOutput(output, runId);
+        }
+    }
+
+    /**
      * 只有宿主提供共享资源的隔离分析才为本次可用结果绑定片段回源能力
      * 登记版本与物理根独立于旧隔离会话，所有回源都须重新预检
      */
@@ -109,7 +133,7 @@ public final class InputPlan {
             progress.resolving();
         }
         checkBinding();
-        ProjectIndex index = ProjectIndex.build(prepared.project(), task.budget(), freeze);
+        ProjectIndex index = ProjectIndex.build(prepared.project(), freeze.effectiveBudget(), freeze);
         checkBinding();
         // 孤立配置及整文件解析失败均不能单独形成可交付输入
         if (index.usableFileCount() == 0) {

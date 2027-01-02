@@ -1,5 +1,6 @@
 package io.foliumprism.workspace.access;
 
+import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.identity.CanonicalJson;
 import io.foliumprism.workspace.access.SecureFileAccess.Entry;
@@ -60,7 +61,7 @@ final class GitMetadata implements GitState.Metadata {
         this.checkpoint = checkpoint;
     }
 
-    Observation observe(boolean granted, Map<String, ByteBuffer> inputs, long depth, InputPlan.Checkpoint reserve)
+    Observation observe(boolean granted, Map<String, ByteBuffer> inputs, TaskBudget budget, InputPlan.Checkpoint reserve)
             throws WorkspaceException {
         if (!granted) {
             return new Observation(GitState.unknown(), new Version("UNKNOWN", null, Map.of()));
@@ -75,7 +76,8 @@ final class GitMetadata implements GitState.Metadata {
         } else {
             reserve.check();
             mutable.put(".git", new Stamp(directory, null));
-            state = GitState.inspect(this, inputs, path -> DiscoveryWalk.selected(source, path, depth));
+            state = GitState.inspect(this, inputs, path -> DiscoveryWalk.selected(source, path,
+                    budget.limit(ResourceLimit.DIRECTORY_DEPTH)), budget);
             if (!directory.equals(lookup(GIT))) {
                 throw new WorkspaceException(CHANGED);
             }

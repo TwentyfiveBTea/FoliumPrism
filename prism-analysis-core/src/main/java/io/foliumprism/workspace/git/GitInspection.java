@@ -1,5 +1,6 @@
 package io.foliumprism.workspace.git;
 
+import io.foliumprism.api.task.TaskBudget;
 import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.workspace.exception.WorkspaceException;
 import org.eclipse.jgit.errors.CorruptObjectException;
@@ -42,6 +43,7 @@ final class GitInspection {
     private static final int DIRC = 0x44495243;
     private static final Pattern INVALID_PATH = Pattern.compile("[<>:\"\\\\|?*\\p{Cc}]|[ .](/|$)");
 
+    private final TaskBudget budget;
     private final GitState.Metadata metadata;
     private final Predicate<String> selected;
     private final ObjectChecker checker = new ObjectChecker();
@@ -51,7 +53,8 @@ final class GitInspection {
     private int visited;
     private int pathChars;
 
-    GitInspection(GitState.Metadata metadata, Predicate<String> selected) {
+    GitInspection(GitState.Metadata metadata, Predicate<String> selected, TaskBudget budget) {
+        this.budget = budget;
         this.metadata = metadata;
         this.selected = selected;
     }
@@ -158,7 +161,7 @@ final class GitInspection {
         parser.reset(bytes);
         for (; !parser.eof(); parser.next(1)) {
             metadata.check();
-            require(++visited <= ResourceLimit.ENTRIES.maximum() && parser.getEntryPathLength() < NAME_LENGTH_MASK);
+            require(++visited <= budget.limit(ResourceLimit.ENTRIES) && parser.getEntryPathLength() < NAME_LENGTH_MASK);
             String path = prefix + UTF_8.newDecoder().decode(
                     ByteBuffer.wrap(parser.getEntryPathBuffer(), 0, parser.getEntryPathLength()));
             checkPath(path);
@@ -190,7 +193,7 @@ final class GitInspection {
         data.limit(size);
         require(data.getInt() == DIRC && data.getInt() == 2);
         int count = data.getInt();
-        require(count >= 0 && count <= ResourceLimit.ENTRIES.maximum());
+        require(count >= 0 && count <= budget.limit(ResourceLimit.ENTRIES));
         byte[] previous = {};
         int lastStage = 0;
         for (int i = 0; i < count; i++) {
@@ -258,7 +261,7 @@ final class GitInspection {
         Entry entry = entries.get(path);
         if (entry == null) {
             pathChars += path.length();
-            require(entries.size() < ResourceLimit.FILES.maximum() && pathChars <= MAX_PATH_CHARS);
+            require(entries.size() < budget.limit(ResourceLimit.FILES) && pathChars <= MAX_PATH_CHARS);
             entry = new Entry();
             entries.put(path, entry);
         }
