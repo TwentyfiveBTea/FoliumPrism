@@ -6,7 +6,11 @@ import io.foliumprism.api.task.TaskReceipt;
 import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.api.task.enums.TaskStage;
+import io.foliumprism.application.budget.BudgetPlan;
+import io.foliumprism.application.budget.BudgetPlanner;
+import io.foliumprism.application.budget.HostCapacity;
 import io.foliumprism.application.task.ControlledSource;
+import io.foliumprism.configuration.Settings;
 import io.foliumprism.application.task.TaskCoordinator;
 import io.foliumprism.application.task.TaskCoordinator.InputTask;
 import io.foliumprism.application.task.TaskSource.Revision;
@@ -25,6 +29,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -310,6 +315,50 @@ class InputTaskTest extends WorkspaceDirectories {
                     assertThrows(WorkspaceException.class, () -> tasks.startInput(plan, registry)).reason());
             assertEquals(0, resources.inFlight());
             assertFalse(Files.exists(directory.resolve("result")));
+        }
+    }
+
+    @Test
+    void automaticAnalysisUsesItsOwnInventoryAndFreezesTheConfiguredLimits() throws Exception {
+        try (ExecutionResources host = new ExecutionResources(ExecutionPolicy.defaults());
+             TaskCoordinator tasks = new TaskCoordinator(new ControlledSource(), host)) {
+            HostCapacity capacity = HostCapacity.inspect(host, UUID.randomUUID(), output, scratch, directory);
+            Settings settings = Settings.merge(Map.of("budget.max-records", "5"), Map.of(), Map.of());
+            BudgetPlanner planner = new BudgetPlanner(host.grant(), settings, capacity);
+            assertEquals("GLOBAL", planner.show().sources().get(ResourceLimit.RECORDS));
+            InputTask run = tasks.startProject(plan(FileAccessProvider.current(), planner.discovery()), registry, planner);
+            UUID workspace = run.request().workspaceId();
+            TaskReceipt receipt = tasks.await(workspace, run.id());
+            assertEquals(TaskCode.RESOURCE_LIMIT, receipt.reason());
+            BudgetPlan estimate = tasks.budgetResult(workspace, run.id()).orElseThrow();
+            assertEquals(2, estimate.scale().javaFiles());
+            assertEquals(20, estimate.scale().inputBytes());
+            assertEquals(3, estimate.limits().limit(ResourceLimit.FILES));
+            assertEquals(5, estimate.limits().limit(ResourceLimit.RECORDS));
+            assertTrue(tasks.projectResult(workspace, run.id()).isEmpty());
+        }
+    }
+
+    @Test
+    void automaticRunChecksTheDerivedOutputBeforeReadingSource() throws Exception {
+        SecureFileAccess files = FileAccessProvider.current();
+        out = OutputPlan.create(directory, directory, output, scratch, null);
+        WorkspaceRegistry.Binding binding = registry.register(request.resolve(null),
+                List.of(new WorkspaceDiscovery.Source(request.resolve(null).repositories().getFirst(),
+                        WorkspaceAccess.root(files, input, false), List.of())));
+        Path outputs = privateDirectory(privateDirectory(directory.resolve(".foliumprism")).resolve("outputs"));
+        Path planned = out.resolve(binding.description().workspaceId(), UUID.randomUUID(),
+                java.time.LocalDateTime.now(), "workspace", (path, owner) -> null);
+        assertEquals(outputs, planned.getParent().getParent());
+        privateDirectory(planned.getParent());
+        try (ExecutionResources host = new ExecutionResources(ExecutionPolicy.defaults());
+             TaskCoordinator tasks = new TaskCoordinator(new ControlledSource(), host)) {
+            HostCapacity capacity = HostCapacity.inspect(host, UUID.randomUUID(), output, scratch, directory);
+            BudgetPlanner planner = new BudgetPlanner(host.grant(), Settings.merge(Map.of(), Map.of(), Map.of()), capacity);
+            InputTask run = tasks.startProject(plan(files, planner.discovery()), registry, planner);
+            TaskReceipt receipt = tasks.await(run.request().workspaceId(), run.id());
+            assertEquals(TaskCode.INPUT_CHANGED, receipt.reason());
+            assertEquals(0, receipt.progress().inputBytes());
         }
     }
 }

@@ -3,6 +3,10 @@ package io.foliumprism.application.task;
 import io.foliumprism.api.query.enums.QueryStatus;
 import io.foliumprism.api.query.exception.QueryException;
 import io.foliumprism.api.task.AnalysisRequest;
+import io.foliumprism.api.task.TaskBudget;
+import io.foliumprism.application.budget.BudgetPlan;
+import io.foliumprism.application.budget.BudgetPlanner;
+import io.foliumprism.workspace.discovery.ProjectScale;
 import io.foliumprism.api.task.TaskReceipt.Version;
 import io.foliumprism.api.task.TaskReceipt;
 import io.foliumprism.api.task.enums.TaskCode;
@@ -177,7 +181,14 @@ public final class TaskCoordinator implements AutoCloseable {
         if (closed || resources.isClosed()) {
             throw new TaskException(INVALID_STATE);
         }
+        requireBudget(request);
         return authorize(request);
+    }
+
+    private void requireBudget(AnalysisRequest request) {
+        if (!resources.permits(request.budget())) {
+            throw new TaskException(RESOURCE_LIMIT);
+        }
     }
 
     /**
@@ -190,17 +201,28 @@ public final class TaskCoordinator implements AutoCloseable {
      * 在排队前记录生效基准，固定输入不会推进该基准
      */
     public InputTask startInput(DiscoveryPlan plan, WorkspaceRegistry registry) throws WorkspaceException {
-        return startInput(new InputIntent(plan, registry, false), null);
+        return startInput(new InputIntent(plan, registry, false, null), null);
     }
 
     /**
      * 与固定输入使用相同的分析准入，继续识别工程归属，不推进持久版本
      */
     public InputTask startProject(DiscoveryPlan plan, WorkspaceRegistry registry) throws WorkspaceException {
-        return startInput(new InputIntent(plan, registry, true), null);
+        return startInput(new InputIntent(plan, registry, true, null), null);
     }
 
-    record InputIntent(DiscoveryPlan plan, WorkspaceRegistry registry, boolean identify) {}
+    /**
+     * 使用同一次发现的统计调整后续预算，不复用独立清单的授权或项目内容
+     */
+    public InputTask startProject(DiscoveryPlan plan, WorkspaceRegistry registry, BudgetPlanner planner)
+            throws WorkspaceException {
+        if (!plan.task().budget().equals(planner.discovery())) {
+            throw new TaskException(RESOURCE_LIMIT);
+        }
+        return startInput(new InputIntent(plan, registry, true, planner), null);
+    }
+
+    record InputIntent(DiscoveryPlan plan, WorkspaceRegistry registry, boolean identify, BudgetPlanner planner) {}
 
     private InputTask startInput(InputIntent intent, TaskRun previous) throws WorkspaceException {
         DiscoveryPlan plan = intent.plan();
@@ -222,6 +244,7 @@ public final class TaskCoordinator implements AutoCloseable {
                 UUID id = submit(input.task(), parent, null, input, revision, reservation);
                 if (intent.identify()) {
                     runs.get(id).projectRequest = plan.task();
+                    runs.get(id).planner = intent.planner();
                 }
                 if (input.isolated()) {
                     runs.get(id).inputIntent = intent;
@@ -262,7 +285,7 @@ public final class TaskCoordinator implements AutoCloseable {
             }
             run = queryRun(workspace, id);
             receipt = run.receipt();
-            queriesForWorkspace = queries.computeIfAbsent(workspace, QueryWorkspace::new);
+            queriesForWorkspace = queries.computeIfAbsent(workspace, key -> new QueryWorkspace(key, resources.queryLimits()));
         }
         return queriesForWorkspace.openProject(run.project, receipt, run.manifest, run.evidenceAccess,
                 () -> queryView(workspace, id), platformDigest, access);
@@ -334,9 +357,15 @@ public final class TaskCoordinator implements AutoCloseable {
         }
         // 重试不复用旧的隔离会话、已打开的输入或进程，预检期间不占任务锁
         try {
-            return startInput(previous.inputIntent, previous).id();
+            InputIntent intent = previous.inputIntent;
+            if (intent.planner() != null) {
+                intent = new InputIntent(intent.plan(), intent.registry(), true, intent.planner().refreshed());
+            }
+            return startInput(intent, previous).id();
         } catch (WorkspaceException rejected) {
             throw new TaskException(classify(rejected));
+        } catch (IOException unavailable) {
+            throw new TaskException(RESOURCE_LIMIT);
         }
     }
 
@@ -420,6 +449,7 @@ public final class TaskCoordinator implements AutoCloseable {
         if (closed || resources.isClosed()) {
             throw new TaskException(INVALID_STATE);
         }
+        requireBudget(request);
         Revision revision = authorize(request);
         if (expected != null) {
             checkRevision(expected, revision);
@@ -430,7 +460,7 @@ public final class TaskCoordinator implements AutoCloseable {
                 reservation == null ? System.nanoTime() : reservation.startedNanos());
         try {
             run.lease = resources.tryAdmit(request.workspaceId(), run.id, () -> execute(run, discovery, input),
-                    () -> stop(run, CANCELLED), () -> cleanupTimeout(run), reservation);
+                    () -> stop(run, CANCELLED), () -> cleanupTimeout(run), reservation, request.budget());
             if (run.lease == null) {
                 throw new TaskException(BUSY);
             }
@@ -460,6 +490,20 @@ public final class TaskCoordinator implements AutoCloseable {
             throw new TaskException(DENIED);
         }
         return run;
+    }
+
+    /**
+     * 返回本任务在宿主账本累计预留的字节数，任务退出后保留计量而释放实际额度
+     */
+    public synchronized ExecutionResources.Allocation usage(UUID workspace, UUID id) {
+        return result(workspace, id, run -> run.lease == null ? run.allocation : run.lease.allocation()).orElseThrow();
+    }
+
+    /**
+     * 复核授权后读取清单阶段的资源评估，未执行到该阶段时为空
+     */
+    public synchronized Optional<BudgetPlan> budgetResult(UUID workspace, UUID id) {
+        return result(workspace, id, run -> run.assessment);
     }
 
     private Revision authorize(AnalysisRequest request) {
@@ -502,7 +546,7 @@ public final class TaskCoordinator implements AutoCloseable {
     private InputPlan.Progress progress(TaskRun run) {
         return new InputPlan.Progress() {
 
-            private final long[] elapsed = new long[REPOSITORIES.maximum() + 1];
+            private final long[] elapsed = new long[Math.toIntExact(run.budget.limit(REPOSITORIES)) + 1];
             private int active;
             private long since;
 
@@ -511,6 +555,28 @@ public final class TaskCoordinator implements AutoCloseable {
                 synchronized (TaskCoordinator.this) {
                     TaskCoordinator.this.check(run);
                     run.total = total;
+                }
+            }
+
+            /**
+             * 按首次清单收紧任务预算，已用时间仍计入本次时限
+             */
+            @Override
+            public TaskBudget measured(ProjectScale scale, TaskBudget ceiling) {
+                if (run.planner == null) {
+                    return ceiling;
+                }
+                BudgetPlan plan = run.planner.estimate(scale, ceiling);
+                synchronized (TaskCoordinator.this) {
+                    TaskCoordinator.this.check(run);
+                    run.assessment = plan;
+                    if (!plan.blockers().isEmpty() || !ceiling.covers(plan.limits())) {
+                        throw new TaskException(RESOURCE_LIMIT);
+                    }
+                    run.budget = plan.limits();
+                    TaskCoordinator.this.check(run);
+                    schedule(run, remaining(run), TIMEOUT);
+                    return run.budget;
                 }
             }
 
@@ -596,7 +662,8 @@ public final class TaskCoordinator implements AutoCloseable {
                     run.begin();
                 }
                 if (input != null && run.projectRequest != null) {
-                    analysis = input.identify(progress(run), run.id, resources);
+                    analysis = run.planner == null ? input.identify(progress(run), run.id, resources)
+                            : input.identifyPlanned(progress(run), run.id, resources, run.planner.naming());
                     prepared = analysis.result();
                 } else if (input != null) {
                     prepared = input.freeze(progress(run), run.id);
@@ -869,7 +936,10 @@ public final class TaskCoordinator implements AutoCloseable {
             run.deadline.cancel(false);
             run.deadline = null;
         }
-        run.lease = null;
+        if (run.lease != null) {
+            run.allocation = run.lease.allocation();
+            run.lease = null;
+        }
         run.moduleNanos.clear();
     }
 

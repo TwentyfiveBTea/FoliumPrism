@@ -9,6 +9,8 @@ import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.api.task.enums.TaskStage;
 import io.foliumprism.api.task.enums.TaskState;
+import io.foliumprism.application.budget.BudgetPlan;
+import io.foliumprism.application.budget.BudgetPlanner;
 import io.foliumprism.application.task.TaskSource.Contribution;
 import io.foliumprism.application.task.TaskSource.Item;
 import io.foliumprism.application.task.TaskSource.Problem;
@@ -45,7 +47,9 @@ final class TaskRun {
     final Version base;
     private final Version visibleBase;
     final TaskSource.Attempt attempt;
-    final TaskBudget budget;
+    TaskBudget budget;
+    BudgetPlanner planner;
+    BudgetPlan assessment;
     final boolean inventoryOnly;
     TaskCoordinator.InputIntent inputIntent;
     boolean dispatching;
@@ -62,6 +66,7 @@ final class TaskRun {
     private final Map<TaskStage, Long> stageNanos = new EnumMap<>(TaskStage.class);
     TaskCode stop;
     ExecutionResources.Lease lease;
+    ExecutionResources.Allocation allocation;
     ScheduledFuture<?> deadline;
     long alarm;
     long memoryBytes;

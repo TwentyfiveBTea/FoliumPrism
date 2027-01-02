@@ -10,6 +10,8 @@ import io.foliumprism.api.task.TaskReceipt;
 import io.foliumprism.api.task.enums.ResourceLimit;
 import io.foliumprism.api.task.enums.TaskCode;
 import io.foliumprism.api.task.enums.TaskStage;
+import io.foliumprism.application.budget.BudgetPlanner;
+import io.foliumprism.application.budget.HostCapacity;
 import io.foliumprism.application.query.QueryAccess;
 import io.foliumprism.application.query.QuerySession;
 import io.foliumprism.application.task.ControlledSource;
@@ -17,6 +19,7 @@ import io.foliumprism.application.task.TaskCoordinator.InputTask;
 import io.foliumprism.application.task.TaskCoordinator;
 import io.foliumprism.application.task.TaskSource.Revision;
 import io.foliumprism.application.task.exception.TaskException;
+import io.foliumprism.configuration.Settings;
 import io.foliumprism.execution.ExecutionResources;
 import io.foliumprism.execution.exception.WorkerException;
 import io.foliumprism.execution.isolation.IsolationFixture;
@@ -59,6 +62,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static io.foliumprism.api.task.enums.TaskState.*;
 import static io.foliumprism.workspace.enums.WorkspaceRejectionReason.*;
@@ -102,6 +106,49 @@ class RepositoryAdmissionTest extends WorkspaceDirectories {
         DiscoveryPolicy policy = new DiscoveryPolicy(Set.of(roots), Set.of());
         return new DiscoveryPlan(requestIntent, (resources, check, scope) -> WorkspaceDiscovery.preflight(
                 request, policy, requestIntent.budget(), out, resources, gate, check, FileAccessProvider::current, scope));
+    }
+
+    @Test
+    void retryRechecksStorageButPreservesTheFirstAssessment() throws Exception {
+        AtomicInteger probes = new AtomicInteger();
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> check.run());
+        try (ExecutionResources host = new ExecutionResources(ExecutionPolicy.defaults());
+             TaskCoordinator tasks = new TaskCoordinator(new ControlledSource(), host)) {
+            BudgetPlanner planner = new BudgetPlanner(host.grant(), Settings.merge(Map.of(), Map.of(), Map.of()), () -> {
+                long space = probes.incrementAndGet() == 1 ? 1024 : 1L << 30;
+                HostCapacity.Disk disk = new HostCapacity.Disk(1, space);
+                return new HostCapacity(4, 1L << 30, 1L << 30, true, host.usage(intent.workspaceId()),
+                        new HostCapacity.Storage(disk, disk, disk));
+            });
+            AnalysisRequest request = new AnalysisRequest(intent.workspaceId(), intent.scopeKey(), planner.discovery());
+            InputTask first = tasks.startProject(plan(request, gate, input, other), registry, planner);
+            UUID workspace = first.request().workspaceId();
+            assertEquals(TaskCode.RESOURCE_LIMIT, tasks.await(workspace, first.id()).reason());
+            UUID second = tasks.retry(workspace, first.id());
+            assertEquals(SUCCEEDED, tasks.await(workspace, second).state());
+            assertEquals(2, probes.get());
+            assertEquals(Set.of("DISK"), tasks.budgetResult(workspace, first.id()).orElseThrow().blockers());
+            assertTrue(tasks.budgetResult(workspace, second).orElseThrow().blockers().isEmpty());
+        }
+    }
+
+    @Test
+    void hostTimeLimitAlsoAppliesWhenOpeningTheProjectSnapshot() throws Exception {
+        WorkerIsolation gate = IsolationFixture.create((module, check) -> check.run());
+        QueryLimits tight = new QueryLimits(100, 1000, 2000, 2 * 1024 * 1024, 20000, 1);
+        try (ExecutionResources resources = new ExecutionResources(ExecutionPolicy.defaults(), TaskBudget.defaults(), tight);
+             TaskCoordinator tasks = new TaskCoordinator(new ControlledSource(), resources, "1".repeat(64))) {
+            InputTask first = tasks.startProject(plan(gate, input, other), registry);
+            UUID workspace = first.request().workspaceId();
+            assertEquals(SUCCEEDED, tasks.await(workspace, first.id()).state());
+            UUID epoch = UUID.randomUUID();
+            QueryAccess slow = new QueryAccess(workspace, () -> epoch, id -> true, x -> false, x -> false, () -> {
+                LockSupport.parkNanos(5_000_000);
+                return false;
+            });
+            assertEquals(QueryStatus.RESOURCE_LIMIT,
+                    assertThrows(QueryException.class, () -> tasks.openQuery(first.id(), slow)).status());
+        }
     }
 
     @Test
